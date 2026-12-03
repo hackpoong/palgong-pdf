@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://onpdf-local.localhost https://script.google.com https://script.googleusercontent.com; worker-src 'self' blob:; frame-src 'none'">
+<title>팔공PDF</title>
+<link rel="stylesheet" href="styles/app.css">
+<script src="js/boot.js"></script>
+</head>
+<body>
+<script type="module" src="js/native-tauri.js"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "팔공PDF",
+  "mainBinaryName": "PalgongPDF",
+  "version": "1.0.2",
+  "identifier": "kr.palgongpdf.app",
+  "build": {
+    "frontendDist": "../build-web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "팔공PDF",
+        "width": 1280,
+        "height": 860,
+        "minWidth": 720,
+        "minHeight": 480,
+        "backgroundColor": "#f7f9fb"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://onpdf-local.localhost https://script.google.com https://script.googleusercontent.com; worker-src 'self' blob:; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "publisher": "팔공PDF",
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": false,
+    "useLocalToolsDir": true,
+    "resources": {
+      "icons/pdf-doc.ico": "pdf-doc.ico",
+      "../resources/hwp2pdf.ps1": "hwp2pdf.ps1"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "nsis": {
+        "template": "nsis/installer.nsi",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "nsis/sidebar.bmp",
+        "installMode": "currentUser",
+        "languages": ["Korean"],
+        "displayLanguageSelector": false,
+        "compression": "lzma"
+      }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMyOUUwQkNFMUZFNzk4M0IKUldRN21PY2Z6Z3Vld2xKK3pKbk5pSkNtMHZvdjFnQkxoQWk4djNOMEN3RVp0YUlJL05EcC9uVjQK",
+      "endpoints": []
+    }
+  }
+}

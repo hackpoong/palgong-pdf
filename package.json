@@ -1,0 +1,96 @@
+{
+  "name": "onpdf",
+  "productName": "팔공PDF",
+  "version": "1.0.2",
+  "description": "팔공PDF - PDF 보기·페이지 편집·마스킹 도구",
+  "author": "팔공PDF",
+  "license": "AGPL-3.0-or-later",
+  "private": true,
+  "main": "main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "assets": "node scripts/build-assets.mjs",
+    "icon": "electron scripts/make-icon.js",
+    "test:engine": "node scripts/test-engine.mjs",
+    "test:e2e": "node scripts/e2e.mjs",
+    "dist": "npm run assets && electron-builder --win",
+    "tauri:dev": "node scripts/prepare-tauri.mjs && tauri dev",
+    "tauri:build": "node scripts/build-tauri.mjs"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11",
+    "mupdf": "^1.28.6"
+  },
+  "devDependencies": {
+    "@fluentui/svg-icons": "^1.1.300",
+    "@tauri-apps/cli": "^2.12.6",
+    "electron": "^45.3.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.50.0",
+    "pretendard": "^1.3.9"
+  },
+  "build": {
+    "appId": "kr.onpdf.app",
+    "productName": "팔공PDF",
+    "executableName": "ONpdf",
+    "artifactName": "ONpdf-${version}-${arch}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main/**/*",
+      "app/**/*",
+      "node_modules/mupdf/dist/*.js",
+      "node_modules/mupdf/dist/*.wasm",
+      "node_modules/mupdf/package.json",
+      "!node_modules/mupdf/dist/*.br",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/ocr.ps1",
+        "to": "ocr.ps1"
+      },
+      {
+        "from": "resources/hwp2pdf.ps1",
+        "to": "hwp2pdf.ps1"
+      },
+      {
+        "from": "vendor/hwp",
+        "to": "hwp",
+        "filter": [
+          "*.dll"
+        ]
+      }
+    ],
+    "asar": true,
+    "electronLanguages": [
+      "ko",
+      "en-US"
+    ],
+    "win": {
+      "icon": "src-tauri/icons/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "ONpdf-Setup-${version}.${ext}",
+      "shortcutName": "온PDF",
+      "language": "1042",
+      "include": "build/installer.nsh"
+    }
+  }
+}
