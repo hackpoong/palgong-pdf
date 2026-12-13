@@ -5,7 +5,7 @@ import {
   stripExt, fmtBytes, arrowNav, tripleClick, colorButton, colorSwatch, paintSwatch, closeMenu, closePopover, popoverOpenFor,
   showMenu, openDialog, confirmBox, dialogOpen, extOf, isTextTarget, rafThrottle, MASK_COLORS, MASK_SHAPES
 } from './ui.js';
-import { dispSize, rectFromDisp, PNUM_FORMATS, hexToRgb, rgbToHex, markBounds } from './engine/shared.js';
+import { dispSize, pageBox, rectFromDisp, rectToDisp, PNUM_FORMATS, hexToRgb, rgbToHex, markBounds } from './engine/shared.js';
 import { maskCharacters, PATTERN_LABELS } from './engine/textfind.js';
 import * as saver from './save.js';
 import { STAMP_EXTS, pngURL, editStamp, drawSignature } from './stamp.js';
@@ -15,6 +15,8 @@ import { isHighlighter, noteColor } from './annot.js';
 import { buildGwannaePanel } from './gwannae/panel.js';
 import { buildTravelPanel } from './gwanoe/panel.js';
 import { buildScanCleanPanel } from './scan-clean.js';
+import { telemetry } from './telemetry.js';
+import { PANELS } from './telemetry-keys.js';
 
 export const TOOLS = [
   { id: 'split', icon: 'cut', title: '페이지 분할', desc: '페이지 사이를 잘라 여러 파일로 저장합니다.', grid: true },
@@ -27,7 +29,7 @@ export const TOOLS = [
   '-',
   { id: 'mask', icon: 'mask', title: '개인정보 삭제', desc: '개인정보를 가리고, 저장할 때 내용을 실제로 삭제합니다.' },
   '-',
-  { id: 'scanClean', icon: 'sparkle', title: '스캔 정리' },
+  { id: 'scanClean', icon: 'sparkle', title: '스캔 문서 정리' },
   { id: 'ocr', icon: 'docText', title: '글자 인식 (OCR)', desc: '스캔한 페이지의 글자를 인식해 찾기·복사·텍스트 편집을 할 수 있게 합니다. 저장하면 보이지 않는 글자 층으로 들어갑니다.' },
   { id: 'textedit', icon: 'textedit', title: '텍스트 편집', desc: '글자를 고치거나 새 글을 씁니다' },
   { id: 'stamp', icon: 'stamp', title: '도장·서명', desc: '도장·서명을 만들어 찍습니다' },
@@ -39,13 +41,45 @@ const UTIL = {
   gwanoe: { id: 'gwanoe', icon: 'train', title: '관외출장 서류' },
   memoList: { id: 'memoList', icon: 'notes', title: '메모 목록' },
   save: { id: 'save', icon: 'save', title: '저장', desc: '압축·암호 같은 저장 옵션을 고른 뒤 저장합니다. 편집 내용은 이때 파일에 반영됩니다.' },
-  printNup: { id: 'printNup', icon: 'twoPage', title: '소책자 인쇄', desc: '여러 페이지를 용지 한 장에 모아 인쇄합니다.' },
+  printNup: { id: 'printNup', icon: 'twoPage', title: '모아 찍기', desc: '여러 페이지를 용지 한 장에 모아 인쇄합니다.' },
   printTile: { id: 'printTile', icon: 'grid', title: '포스터 인쇄', desc: '큰 페이지를 여러 장에 나누어 이어 붙여 인쇄합니다.' }
 };
 export const STAMP_DRAG_TYPE = 'application/x-onpdf-stamp';
 const defOf = id => UTIL[id] || TOOLS.find(t => t && t.id === id);
 
 const MM = 72 / 25.4;
+
+// 자른 크기 옆에 보일 용지 이름(±2mm, 가로·세로 모두)
+const PAPERS = [['A3', 297, 420], ['A4', 210, 297], ['A5', 148, 210], ['B4', 257, 364], ['B5', 182, 257], ['레터', 216, 279]];
+function paperName(w, hh) {
+  const a = Math.min(w, hh), b = Math.max(w, hh);
+  return PAPERS.find(([, pw, ph]) => Math.abs(a - pw) <= 2 && Math.abs(b - ph) <= 2)?.[0] || '';
+}
+
+// 쪽을 작게 그려 흰 바탕이 아닌 곳의 둘레를 화면 좌표(pt)로 찾는다. 점 몇 개짜리 티끌은 무시
+async function inkBox(t, p) {
+  const [W, H] = dispSize(p);
+  const scale = Math.min(2, 700 / Math.max(W, H));
+  const r = await t.engine.render({ src: p.src, idx: p.idx, rot: p.rot || 0, box: pageBox(p), scale }, 2).promise;
+  const bmp = r.bitmap, cw = bmp.width, ch = bmp.height;
+  const c = new OffscreenCanvas(cw, ch), g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, cw, ch);
+  g.drawImage(bmp, 0, 0);
+  bmp.close?.();
+  const d = g.getImageData(0, 0, cw, ch).data;
+  const rows = new Uint32Array(ch), cols = new Uint32Array(cw);
+  for (let y = 0, i = 0; y < ch; y++) for (let x = 0; x < cw; x++, i += 4) {
+    if (Math.min(d[i], d[i + 1], d[i + 2]) < 200) { rows[y]++; cols[x]++; }
+  }
+  const speck = 1;
+  const first = a => a.findIndex(v => v > speck);
+  const last = a => { for (let k = a.length - 1; k >= 0; k--) if (a[k] > speck) return k; return -1; };
+  const x0 = first(cols), x1 = last(cols), y0 = first(rows), y1 = last(rows);
+  if (x0 < 0 || y0 < 0) return null;
+  const kx = W / cw, ky = H / ch;
+  return [x0 * kx, y0 * ky, (x1 + 1) * kx, (y1 + 1) * ky];
+}
 const WM_FONT = "400 {s}px Pretendard, 'Malgun Gothic', sans-serif";
 let measureCtx = null;
 
@@ -64,23 +98,33 @@ function footRow(...kids) {
   return h('div', { class: 'rp-acts' }, kids);
 }
 
+// 적용 범위: 「현재 페이지 / 전체 페이지」. 썸네일·전체보기에서 여러 쪽을 고르면 「전체」 자리에 「선택된 페이지 ④」가 온다.
+// 고른 쪽이 생기면 「전체」를 고른 상태는 「선택」으로, 고른 쪽이 없어지면 「선택」은 처음 값으로 돌아간다.
 function scopeControl(tab, value, onChange, short = false) {
+  const initial = value === 'sel' ? 'cur' : value;
+  const multi = () => tab.sel.size > 1;
+  const fit = v => multi() ? (v === 'all' ? 'sel' : v) : (v === 'sel' ? initial : v);
   const build = () => segmented([
-    { value: 'all', label: '전체' },
-    { value: 'cur', label: short ? '현재' : '현재 페이지' },
-    { value: 'sel', label: short ? '선택' : `선택 ${tab.sel.size}페이지`, title: short ? undefined : '썸네일이나 전체보기에서 고른 페이지에만 적용' }
+    { value: 'cur', label: short ? '현재' : '현재 페이지', title: '지금 보는 페이지에만 적용' },
+    multi()
+      ? { value: 'sel', label: [short ? '선택' : '선택된 페이지', h('span', { class: 'scope-n' }, String(tab.sel.size))],
+        title: `썸네일·전체보기에서 고른 ${tab.sel.size}페이지에만 적용` }
+      : { value: 'all', label: short ? '전체' : '전체 페이지', title: '모든 페이지에 적용' }
   ], value, v => { value = v; onChange(v); });
   const wrap = h('div', { class: 'scope' });
-  let seg = build();
-  wrap.appendChild(seg.el);
-  const off = tab.on('sel', () => {
-    if (value === 'sel' && !tab.sel.size) { value = 'all'; onChange('all'); }
-    wrap.removeChild(seg.el);
+  let seg = null;
+  const render = () => {
+    const next = fit(value);
+    if (seg) wrap.removeChild(seg.el);
+    const changed = next !== value;
+    value = next;
     seg = build();
     wrap.appendChild(seg.el);
-    seg.el.lastChild.disabled = tab.sel.size === 0;
-  });
-  seg.el.lastChild.disabled = tab.sel.size === 0;
+    return changed;
+  };
+  // 처음부터 여러 쪽을 고른 채 열면 바뀐 값은 패널이 다 만들어진 뒤 알린다
+  if (render()) queueMicrotask(() => onChange(value));
+  const off = tab.on('sel', () => { if (render()) onChange(value); });
   return { el: wrap, dispose: off };
 }
 
@@ -130,7 +174,8 @@ export class ToolPanel {
     },
       h('span', { class: 'rail-ic' }, icon(UTIL.gwanoe.icon, 20)),
       h('span', { class: 'rail-text' }, h('b', null, UTIL.gwanoe.title), h('small', { class: 'rail-soon' }, '준비 중')));
-    rail.append(h('span', { class: 'rail-sep' }), gwannaeBtn, gwanoeBtn);
+    // 팔공 업무도구: 「업무자동화 도구」를 끄고 설치하면 출장 서류 단추를 두지 않는다
+    if (this.tab.app.settings.automation !== false) rail.append(h('span', { class: 'rail-sep' }), gwannaeBtn, gwanoeBtn);
 
     this.railToggleIc = h('span', { class: 'rail-ic' }, icon('panelRightContract', 20));
     this.railToggleLabel = h('b', null, '접기');
@@ -156,20 +201,26 @@ export class ToolPanel {
 
   isUtility() { return this.tool === 'save' || this.tool === 'printNup' || this.tool === 'printTile'; }
 
+  // 창이 좁으면(app.railNarrow) 저장한 설정과 관계없이 아이콘만 보인다.
+  // 그때 「펼치기」를 누르면 이번에만 펼치고 설정은 그대로 둔다.
   isRailExpanded() {
-    return !(this.open && this.tool) && !this.tab.app.settings.railCollapsed;
+    const app = this.tab.app;
+    if (this.open && this.tool) return false;
+    return app.railNarrow ? !!app.railNarrowOpen : !app.settings.railCollapsed;
   }
 
   toggleRail() {
-    const collapsed = !!this.tab.app.settings.railCollapsed;
+    const app = this.tab.app;
     if (this.open && this.tool) {
-      this.tab.app.saveSetting('railCollapsed', false);
+      if (app.railNarrow) app.railNarrowOpen = true;
+      else app.saveSetting('railCollapsed', false);
       this.show(null);
       return;
     }
-    this.tab.app.saveSetting('railCollapsed', !collapsed);
+    if (app.railNarrow) app.railNarrowOpen = !app.railNarrowOpen;
+    else app.saveSetting('railCollapsed', !app.settings.railCollapsed);
     this.rail.classList.remove('hover-expand');
-    for (const t of this.tab.app.tabs) t.panel?.paintRail();
+    for (const t of app.tabs) t.panel?.paintRail();
   }
 
   onGwannaeClick() {
@@ -248,7 +299,7 @@ export class ToolPanel {
 
   paintRail() {
     const showTool = this.open && !!this.tool;
-    const expanded = !showTool && !this.tab.app.settings.railCollapsed;
+    const expanded = this.isRailExpanded();
     if (expanded) this.rail.classList.remove('hover-expand');
     this.el.classList.toggle('closed', !showTool);
     this.el.classList.toggle('show-tool', showTool);
@@ -303,7 +354,22 @@ export class ToolPanel {
     if (this.cur && this.cur.focusBatch) this.cur.focusBatch();
   }
 
+  markApplied(name = this.tool) {
+    if (this._panelSession && this._panelSession.name === name && !this._panelSession.applied) {
+      this._panelSession.applied = true;
+      telemetry?.panel(name, 'apply');
+    }
+  }
+
+  _finishPanelSession() {
+    if (this._panelSession) {
+      if (!this._panelSession.applied) telemetry?.panel(this._panelSession.name, 'noapply');
+      this._panelSession = null;
+    }
+  }
+
   dispose() {
+    this._finishPanelSession();
     if (this.cur && this.cur.dispose) this.cur.dispose();
     this.cur = null;
   }
@@ -315,6 +381,7 @@ export class ToolPanel {
       t.confirmLeaveSplit().then(ok => { if (ok) this.show(name); });
       return;
     }
+    closeMenu();
     this.dispose();
     const prev = this.tool;
     this.tool = name;
@@ -353,6 +420,10 @@ export class ToolPanel {
     if (name !== 'mask' && def.desc) this.inner.appendChild(h('div', { class: 'rp-desc' }, def.desc));
     this.inner.appendChild(body);
     this.inner.appendChild(foot);
+    if (PANELS.has(name)) {
+      this._panelSession = { name, applied: false };
+      telemetry?.panel(name, 'open');
+    }
     this.cur = BUILDERS[name](this, body, foot) || {};
     this.setOpen(true);
     if (name === 'textedit' && t.tool !== name) t.setTool(name);
@@ -717,8 +788,10 @@ const BUILDERS = {
       const rev = ++refreshId;
       await initTextStamps(store);
       const list = sortStamps(await store.list());
-      const stamps = await Promise.all(list.filter(stamp => !stamp.hidden)
+      // 그림을 못 읽은 도장 하나 때문에 목록 전체가 비지 않게, 읽은 것만 보인다
+      const read = await Promise.allSettled(list.filter(stamp => !stamp.hidden)
         .map(async stamp => ({ ...stamp, png: pngURL(await store.read(stamp.id)) })));
+      const stamps = read.filter(r => r.status === 'fulfilled').map(r => r.value);
       if (disposed || rev !== refreshId) return;
       grid.replaceChildren(...stamps.map(stamp => {
         const tile = h('button', { class: 'stamp-tile', type: 'button', dataset: { stamp: stamp.id }, draggable: true,
@@ -1195,8 +1268,8 @@ const BUILDERS = {
         t.saveToolSetting('mask', { mode: t.maskMode, color: hex });
       }
       savePrefs();
-      updateMasks(m => m.shape === 'text' || rgbToHex(m.color || [0, 0, 0]) === hex ? m : { ...m, color: hexToRgb(hex) },
-        '마스킹 색 변경');
+      if (updateMasks(m => m.shape === 'text' || rgbToHex(m.color || [0, 0, 0]) === hex ? m : { ...m, color: hexToRgb(hex) },
+        '마스킹 색 변경')) panel.markApplied('mask');
       refreshStyle();
       if (rev) showReview();
     };
@@ -1205,11 +1278,11 @@ const BUILDERS = {
       clearTypeHighlight();
       st.shape = value === 'text' ? 'text' : 'fill';
       savePrefs();
-      updateMasks(m => {
+      if (updateMasks(m => {
         const nextShape = st.shape === 'text' && m.replacement?.length ? 'text' : 'fill';
         if ((m.shape || 'fill') === nextShape) return m;
         return { ...m, shape: nextShape, rects: (nextShape === 'text' ? m.textRects : m.fillRects) || m.rects };
-      }, '마스킹 모양 변경');
+      }, '마스킹 모양 변경')) panel.markApplied('mask');
       refreshStyle();
       if (rev) showReview();
     };
@@ -1360,6 +1433,8 @@ const BUILDERS = {
         if (!t.commit(m => ({ ...m, pages: m.pages.map(p => by.has(p.id)
           ? { ...p, marks: [...p.marks, ...by.get(p.id)] } : p)
         }), false, '개인정보 삭제')) return;
+        telemetry?.metric('use', 'mask.mode.find');
+        panel.markApplied('mask');
         recent = { id, before, entries, models: new WeakMap([[t.model, { range: st.maskRange, suppressed: [] }]]), review: null };
         bar.hidden = false;
         refreshBatch();
@@ -1412,6 +1487,8 @@ const BUILDERS = {
               const colors = await resolveColors([r]);
               if (disposed || t.saving || rev?.list[rev.i] !== r || t.indexOf(r.p.id) < 0 || isMasked(t.pageById(r.p.id), r.hit)) return;
               t.addMark(r.p.id, maskMark(r.hit, colors.get(r.hit)));
+              telemetry?.metric('use', 'mask.mode.auto');
+              panel.markApplied('mask');
               rev.done++; rev.i++; showReview();
             } finally {
               masking = false;
@@ -1427,7 +1504,7 @@ const BUILDERS = {
     };
 
     const count = h('span', { class: 'rp-count' });
-    const reset = button('초기화', { icon: 'eraser', title: '마스킹 영역을 모두 해제합니다', onClick: () => { clearTypeHighlight(); t.clearMasks(); } });
+    const reset = button('초기화', { icon: 'eraser', title: '마스킹 영역을 모두 해제합니다', onClick: () => { clearTypeHighlight(); if (t.maskCount() > 0) panel.markApplied('mask'); t.clearMasks(); } });
     const upd = () => {
       clearTypeHighlight();
       if (recent && !editingBatch) {
@@ -1514,7 +1591,12 @@ const BUILDERS = {
     body.appendChild(h('div', { class: 'pf-h' }, '워터마크는 실제 글자로 들어가며, 저장할 때 파일에 반영됩니다.'));
     const applyBtn = button('적용', { kind: 'primary', onClick: () => apply() });
     const resetBtn = button('초기화', { title: '적용한 워터마크를 모두 지웁니다', onClick: () => {
-      if (t.model.wm.length) { t.commit(m => Object.assign({}, m, { wm: [] }), false, '워터마크 삭제'); t.undoToast('워터마크를 지웠습니다'); }
+      if (t.model.wm.length) {
+        telemetry?.metric('use', 'annot.watermark.remove');
+        panel.markApplied('watermark');
+        t.commit(m => Object.assign({}, m, { wm: [] }), false, '워터마크 삭제');
+        t.undoToast('워터마크를 지웠습니다');
+      }
       push();
     } });
     const updBtns = () => {
@@ -1528,9 +1610,12 @@ const BUILDERS = {
       if (!d || d.type !== 'wm') return;
       const ids = t.scopeIds(st.scope);
       if (!ids.length) { alertBox('적용할 페이지가 없습니다', '적용 범위를 확인해 주세요.'); return; }
+      const had = t.model.wm.length > 0;
       const spec = Object.assign({ id: uid('w') }, d.spec, { pages: st.scope === 'all' ? 'all' : ids });
       t.setDraft(null);
       t.commit(m => Object.assign({}, m, { wm: [...m.wm, spec] }), false, '워터마크 추가');
+      telemetry?.metric('use', 'annot.watermark.' + (had ? 'change' : 'apply'));
+      panel.markApplied('watermark');
       updBtns();
     };
     const off = t.on('model', updBtns);
@@ -1542,13 +1627,38 @@ const BUILDERS = {
   // ───────────── 자르기 ─────────────
   crop(panel, body, foot) {
     const t = panel.tab;
-    const st = { scope: 'all', m: { t: 0, r: 0, b: 0, l: 0 } };
+    const st = { scope: 'cur', ratio: null, m: { t: 0, r: 0, b: 0, l: 0 } };
     t.setActiveTool('crop');
-    const push = () => { t.setDraft({ type: 'crop', scope: st.scope, m: Object.assign({}, st.m) }); upd(); };
+    const push = () => { t.setDraft({ type: 'crop', scope: st.scope, ratio: st.ratio, m: Object.assign({}, st.m) }); upd(); };
     const mk = (label, key) => numField({ label, min: 0, max: 200, step: 1, value: 0, unit: 'mm', onInput: v => { st.m[key] = v * MM; push(); } });
     const f = { t: mk('위', 't'), b: mk('아래', 'b'), l: mk('왼쪽', 'l'), r: mk('오른쪽', 'r') };
-    body.appendChild(h('div', { class: 'pf-h' }, '페이지 가장자리의 손잡이를 안쪽으로 끌거나 아래 값을 조정하세요. 어둡게 표시된 부분이 잘립니다.'));
+    body.appendChild(h('div', { class: 'pf-h' }, '페이지 위를 끌어 남길 범위를 그리고, 모서리·변을 끌어 맞추세요. Shift를 누른 채 모서리를 끌면 비율이 그대로입니다. 상자 안을 끌면 옮겨지고, 두 번 누르거나 Enter를 누르면 적용됩니다. 어둡게 표시된 부분이 잘립니다.'));
+    const fitBtn = button('내용에 맞추기', { icon: 'crop', title: '글자·그림이 있는 곳만 남기도록 여백을 찾습니다', onClick: () => fitContent() });
+    body.appendChild(h('div', { class: 'crop-fit' }, fitBtn));
+    // 비율: 고르면 지금 상자 안에서 그 비율로 가장 크게 맞추고, 끌어도 비율이 그대로
+    const fitRatio = () => {
+      const p = t.model.pages[t.cur];
+      if (!p || !st.ratio) return;
+      const [W, H] = dispSize(p);
+      const x0 = clamp(st.m.l, 0, W - 20), y0 = clamp(st.m.t, 0, H - 20);
+      const x1 = clamp(W - st.m.r, x0 + 20, W), y1 = clamp(H - st.m.b, y0 + 20, H);
+      const w = x1 - x0, hh = y1 - y0;
+      const R = st.ratio === 'page' ? W / H : (w >= hh ? 297 / 210 : 210 / 297);
+      const nw = w / hh > R ? hh * R : w, nh = w / hh > R ? hh : w / R;
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      st.m = { l: cx - nw / 2, t: cy - nh / 2, r: W - cx - nw / 2, b: H - cy - nh / 2 };
+    };
+    const ratioSeg = segmented([
+      { value: null, label: '자유' },
+      { value: 'page', label: '원래 쪽', title: '페이지와 같은 가로세로 비율' },
+      { value: 'a4', label: 'A4', title: 'A4 비율(상자 모양에 따라 세로·가로)' }
+    ], st.ratio, v => { st.ratio = v; fitRatio(); push(); });
+    body.appendChild(field('비율', ratioSeg.el));
     for (const k of ['t', 'b', 'l', 'r']) body.appendChild(f[k].el);
+    const sizeInfo = h('div', { class: 'pf-h crop-size' });
+    body.appendChild(sizeInfo);
+    const markWarn = h('div', { class: 'pf-h crop-mark-warn', hidden: true }, '그려 넣은 표시 일부가 자르기 상자 밖에 있어요');
+    body.appendChild(markWarn);
     const sc = scopeControl(t, st.scope, v => { st.scope = v; push(); });
     body.appendChild(field('적용 범위', sc.el));
     const cropped = h('div', { class: 'pf-h' });
@@ -1565,7 +1675,7 @@ const BUILDERS = {
     const resetBtn = button('초기화', { title: '자른 페이지를 원래 크기로 되돌립니다', onClick: () => {
       st.m = { t: 0, r: 0, b: 0, l: 0 };
       const ids = t.model.pages.filter(p => p.crop).map(p => p.id);
-      if (ids.length) { t.mapPages(ids, p => Object.assign({}, p, { crop: null }), '페이지 자르기 해제'); t.undoToast(`${ids.length}페이지의 자르기를 되돌렸습니다`); }
+      if (ids.length) { panel.markApplied('crop'); t.mapPages(ids, p => Object.assign({}, p, { crop: null }), '페이지 자르기 해제'); t.undoToast(`${ids.length}페이지의 자르기를 되돌렸습니다`); }
       push();
     } });
     const upd = () => {
@@ -1573,8 +1683,70 @@ const BUILDERS = {
       cropped.textContent = n ? `자른 페이지 ${n}페이지` : '';
       applyBtn.disabled = !has();
       resetBtn.disabled = !n && !has();
+      // 지금 보는 쪽 기준으로 자른 뒤 크기(mm)와 가까운 용지 이름
+      const p = t.model.pages[t.cur];
+      if (p) {
+        const [W, H] = dispSize(p);
+        const w = Math.max(0, W - st.m.l - st.m.r) / MM, hh = Math.max(0, H - st.m.t - st.m.b) / MM;
+        const paper = paperName(w, hh);
+        sizeInfo.textContent = `${has() ? '자른 뒤' : '지금'} 크기 ${Math.round(w)} × ${Math.round(hh)}mm${paper ? ` (${paper})` : ''}`;
+      }
+      let outside = false;
+      if (has()) {
+        const scopeIds = new Set(t.scopeIds(st.scope));
+        for (const pg of t.model.pages) {
+          if (!scopeIds.has(pg.id) || !pg.marks?.length) continue;
+          const [W, H] = dispSize(pg);
+          const cx0 = clamp(st.m.l, 0, W - 20), cy0 = clamp(st.m.t, 0, H - 20);
+          const cx1 = clamp(W - st.m.r, cx0 + 20, W), cy1 = clamp(H - st.m.b, cy0 + 20, H);
+          for (const mk of pg.marks) {
+            const b = markBounds(mk);
+            if (!Number.isFinite(b[0]) || !Number.isFinite(b[1]) || !Number.isFinite(b[2]) || !Number.isFinite(b[3])) continue;
+            const [dx0, dy0, dx1, dy1] = rectToDisp(pg, b);
+            if (dx0 < cx0 - 0.5 || dy0 < cy0 - 0.5 || dx1 > cx1 + 0.5 || dy1 > cy1 + 0.5) {
+              outside = true;
+              break;
+            }
+          }
+          if (outside) break;
+        }
+      }
+      markWarn.hidden = !outside;
     };
-    offs.push(t.on('model', upd));
+    offs.push(t.on('model', upd), t.on('cur', upd));
+    offs.push(t.on('cropapply', () => apply()));
+    // 내용에 맞추기: 고른 범위의 쪽을 작게 그려 흰 바탕이 아닌 곳을 찾고, 모든 쪽의 내용이 들어가는 같은 여백으로
+    let fitting = false;
+    const fitContent = async () => {
+      if (fitting) return;
+      const ids = new Set(t.scopeIds(st.scope));
+      const pages = t.model.pages.filter(p => ids.has(p.id));
+      if (!pages.length) { alertBox('적용할 페이지가 없습니다', '적용 범위를 확인해 주세요.'); return; }
+      fitting = true;
+      fitBtn.disabled = true;
+      const label = fitBtn.querySelector('.btn-l');
+      const PAD = 2 * MM;
+      let found = null;
+      try {
+        for (let i = 0; i < pages.length; i++) {
+          if (pages.length > 3) label.textContent = `찾는 중… ${i + 1}/${pages.length}`;
+          const box = await inkBox(t, pages[i]);
+          if (!box) continue;
+          const [W, H] = dispSize(pages[i]);
+          const m = { l: Math.max(0, box[0] - PAD), t: Math.max(0, box[1] - PAD), r: Math.max(0, W - box[2] - PAD), b: Math.max(0, H - box[3] - PAD) };
+          found = found ? { l: Math.min(found.l, m.l), t: Math.min(found.t, m.t), r: Math.min(found.r, m.r), b: Math.min(found.b, m.b) } : m;
+        }
+      } catch (e) {
+        if (e?.code !== 'CANCELED') toastError('내용을 찾지 못했습니다');
+      } finally {
+        fitting = false;
+        fitBtn.disabled = false;
+        label.textContent = '내용에 맞추기';
+      }
+      if (!found) { toast('글자나 그림을 찾지 못했습니다', { kind: 'plain' }); return; }
+      st.m = found;
+      push();
+    };
     const apply = () => {
       if (!has()) return;
       const ids = t.scopeIds(st.scope);
@@ -1587,6 +1759,7 @@ const BUILDERS = {
         return Object.assign({}, p, { crop: rectFromDisp(p, [x0, y0, x1, y1]) });
       }, '페이지 자르기');
       st.m = { t: 0, r: 0, b: 0, l: 0 };
+      panel.markApplied('crop');
       push();
     };
     foot.appendChild(footRow(applyBtn, resetBtn));
@@ -1658,12 +1831,20 @@ const BUILDERS = {
     const applyBtn = button('적용', { kind: 'primary', onClick: () => {
       const d = t.draft;
       if (!d || d.type !== 'pnum') return;
+      const had = !!(t.model.pnum || t.model.hf);
       t.setDraft(null);
       t.commit(m => Object.assign({}, m, { pnum: d.spec, hf: d.hf }), false, '페이지 번호·머리글 적용');
+      telemetry?.metric('use', 'annot.pnum.' + (!d.spec && !d.hf ? 'remove' : had ? 'change' : 'apply'));
+      panel.markApplied('pnum');
       upd();
     } });
     const resetBtn = button('초기화', { title: '적용한 페이지 번호와 머리글·바닥글을 지웁니다', onClick: () => {
-      if (t.model.pnum || t.model.hf) { t.commit(m => Object.assign({}, m, { pnum: null, hf: null }), false, '페이지 번호·머리글 삭제'); t.undoToast('페이지 번호를 지웠습니다'); }
+      if (t.model.pnum || t.model.hf) {
+        telemetry?.metric('use', 'annot.pnum.remove');
+        panel.markApplied('pnum');
+        t.commit(m => Object.assign({}, m, { pnum: null, hf: null }), false, '페이지 번호·머리글 삭제');
+        t.undoToast('페이지 번호를 지웠습니다');
+      }
       push();
     } });
     const upd = () => {
@@ -1708,6 +1889,7 @@ const BUILDERS = {
     const start = () => {
       const pages = pagesInScope();
       if (!pages.length) return;
+      panel.markApplied('ocr');
       t.recognizePages(pages, force);
       paintBusy();
     };
@@ -1753,7 +1935,7 @@ const BUILDERS = {
         title: '눌러서 그 페이지로 이동', onclick: () => t.jump(t.indexOf(r.p.id)) },
         h('b', null, (r.i + 1) + '페이지'),
         h('span', null, label[r.state] + (r.words ? ` · 낱말 ${r.words}개` : '')),
-        iconButton('refresh', '이 페이지 다시 인식', e => { e.stopPropagation(); t.recognizePages([r.p], true); paintBusy(); }),
+        iconButton('refresh', '이 페이지 다시 인식', e => { e.stopPropagation(); panel.markApplied('ocr'); t.recognizePages([r.p], true); paintBusy(); }),
         r.state === 'done' || r.state === 'empty' ? iconButton('delete', '인식 결과 지우기', e => { e.stopPropagation(); t.clearOcr(r.p); }) : null)),
         ...(rows.length > 500 ? [h('div', { class: 'pf-h' }, `처음 500페이지만 보입니다`)] : []));
       if (!rows.length) list.replaceChildren(h('div', { class: 'pf-h' }, '스캔한 페이지가 없습니다.'));
@@ -1778,7 +1960,7 @@ const BUILDERS = {
     body.append(h('div', { class: 'rp-row' }, all.el, status), listEl);
     const saveBtn = button('저장', { kind: 'primary wide', icon: 'save', onClick: () => {
       const keys = items.filter(i => i.on).map(i => i.key);
-      if (keys.length) saver.extractImages(t, saveBtn, keys);
+      if (keys.length) { panel.markApplied('images'); saver.extractImages(t, saveBtn, keys); }
     } });
     const upd = () => {
       const n = items.filter(i => i.on).length;
@@ -1812,11 +1994,17 @@ const BUILDERS = {
       return new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
     };
     const copyImage = async it => {
+      telemetry?.metric('use', 'images.act.copy1');
+      panel.markApplied('images');
       try {
         const ok = await window.native.copyImage(await asPng(await fullImage(it.key)));
+        telemetry?.metric('use', ok ? 'images.res.done' : 'images.res.fail');
         if (ok) toast('이미지를 복사했습니다');
         else toastError('이미지를 복사하지 못했습니다');
-      } catch (e) { if (e.code !== 'ENGINE_TIMEOUT') toastError('이미지를 복사하지 못했습니다'); }
+      } catch (e) {
+        telemetry?.metric('use', 'images.res.fail');
+        if (e.code !== 'ENGINE_TIMEOUT') toastError('이미지를 복사하지 못했습니다');
+      }
     };
     const preview = async it => {
       try {
@@ -1848,7 +2036,7 @@ const BUILDERS = {
           { label: '이미지 복사', icon: 'copy', onClick: () => copyImage(it) },
           { label: '크게 보기', icon: 'zoomIn', onClick: () => preview(it) },
           '-',
-          { label: '이 이미지 저장…', icon: 'save', onClick: () => saver.extractImages(t, saveBtn, [it.key]) }
+          { label: '이 이미지 저장…', icon: 'save', onClick: () => { panel.markApplied('images'); saver.extractImages(t, saveBtn, [it.key]); } }
         ], { x: e.clientX, y: e.clientY });
       });
       el.addEventListener('dragstart', async e => {
@@ -2009,7 +2197,7 @@ const BUILDERS = {
     body.appendChild(clFold.el);
     paintCl();
 
-    body.appendChild(h('div', { class: 'pf' }, button('페이지를 이미지로 저장…', { icon: 'image', kind: 'wide left', onClick: () => saver.exportImages(t, null) })));
+    body.appendChild(h('div', { class: 'pf' }, button('페이지를 이미지로 저장…', { icon: 'image', kind: 'wide left', onClick: () => { panel.markApplied('save'); saver.exportImages(t, null); } })));
 
     const extra = () => {
       err.hidden = true;
@@ -2035,17 +2223,17 @@ const BUILDERS = {
       if (st.flatten || st.strip) ex.clean = { flatten: st.flatten, strip: st.strip };
       return ex;
     };
-    const overBtn = button('기존 파일에 저장', { title: '지금 파일에 덮어씁니다 (Ctrl+Shift+S)', onClick: () => { const ex = extra(); if (ex !== false) saver.saveOverwrite(t, overBtn, ex); } });
-    const asBtn = button('다른 이름으로 저장', { kind: 'primary', icon: 'save', title: '새 이름과 위치를 고릅니다 (Alt+V)', onClick: () => { const ex = extra(); if (ex !== false) saver.saveAs(t, asBtn, ex); } });
+    const overBtn = button('기존 파일에 저장', { title: '지금 파일에 덮어씁니다 (Ctrl+Shift+S)', onClick: () => { const ex = extra(); if (ex !== false) { panel.markApplied('save'); saver.saveOverwrite(t, overBtn, ex); } } });
+    const asBtn = button('다른 이름으로 저장', { kind: 'primary', icon: 'save', title: '새 이름과 위치를 고릅니다 (Alt+V)', onClick: () => { const ex = extra(); if (ex !== false) { panel.markApplied('save'); saver.saveAs(t, asBtn, ex); } } });
     foot.appendChild(footRow(asBtn, overBtn));
     foot.appendChild(button('한글(HWPX)로 저장…', { kind: 'wide', icon: 'doc',
-      onClick: () => saver.saveHwpx(t, t.saveBtn.main) }));
+      onClick: () => { panel.markApplied('save'); saver.saveHwpx(t, t.saveBtn.main); } }));
     const off = t.on('model', () => { paintChange(); if (cFold.open && st.model !== t.model && !t.loading) estimate(); });
     paintChange();
     return { extra, dispose() { disposed = true; off(); cancelEst(); } };
   },
 
-  // ───────────── 소책자·포스터 인쇄 ─────────────
+  // ───────────── 모아 찍기·포스터 인쇄 ─────────────
   printNup(panel, body, foot) { return buildPrintPanel(panel, body, foot, 'nup'); },
   printTile(panel, body, foot) { return buildPrintPanel(panel, body, foot, 'tile'); },
 
@@ -2214,6 +2402,7 @@ function buildPrintPanel(panel, body, foot, mode) {
     else if (st.range === 'sel') idxs = t.model.pages.map((p, i) => t.sel.has(p.id) ? i : -1).filter(i => i >= 0);
     else idxs = saver.parseRange(custom.value, t.model.pages.length);
     if (!idxs || !idxs.length) { err.hidden = false; return; }
+    panel.markApplied(mode === 'nup' ? 'printNup' : 'printTile');
     saver.printRun(t, { idxs, dpi: st.dpi, layout: Object.assign({}, st, { layout: mode }) }, printBtn);
   } });
   foot.appendChild(printBtn);

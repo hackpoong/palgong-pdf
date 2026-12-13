@@ -10,6 +10,7 @@ import { rangeRects } from './engine/textfind.js';
 import { TextEdit, textStyle, boxFontStyle } from './textedit.js';
 import { approvalLayout, editPlacedStamp, renderStamp } from './stamptext.js';
 import { cropDialog } from './imageins.js';
+import { telemetry } from './telemetry.js';
 
 // 찍힌 도장 색 바꾸기: 만들 때와 같은 고정 색
 const STAMP_COLORS_TEXT = [['빨강', '#e60012'], ['남색', '#1f2a7a'], ['검정', '#000000']];
@@ -578,6 +579,7 @@ export class AnnotLayer {
   toggleNote(pageId, ref, mk, focus = true) {
     const next = !this.isOpen(pageId, ref, mk), key = noteKey(pageId, ref.id);
     this.openState.set(key, next);
+    if (next && ref.id !== '@draft') telemetry?.metric('use', 'note.act.open');
     if (!next) this.saveCard(this.cards.get(key));
     this.redrawPage(pageId);
     if (next && focus) this.cards.get(key)?.ta.focus({ preventScroll: true });
@@ -586,6 +588,7 @@ export class AnnotLayer {
   // 메모를 펴고 입력할 수 있게 한다(내용이 없는 형광펜에 메모를 붙일 때도 쓴다).
   openNote(pageId, ref) {
     const key = noteKey(pageId, ref.id);
+    if (!this.openState.get(key)) telemetry?.metric('use', 'note.act.open');
     this.openState.set(key, true);
     this.redrawPage(pageId);
     this.cards.get(key)?.ta.focus({ preventScroll: true });
@@ -736,6 +739,7 @@ export class AnnotLayer {
       if (!d) return;
       if (!text) return;       // 빈 새 메모는 포커스를 잃어도 남겨 두고, 다른 곳을 누르면 버린다(closeDraft).
       this.noteDraft = null;
+      telemetry?.metric('use', 'note.act.new');
       t.groupUndo(() => {
         const ref = t.addMark(d.pageId, Object.assign({}, d.mk, { text, open: this.isOpen(d.pageId, c.ref, d.mk) }));
         this.remapNote(d.pageId, c.ref, ref);
@@ -747,6 +751,7 @@ export class AnnotLayer {
     if (!ent) return;
     if (text === (ent.mark.text || '')) { if (!text && !c.isNote) this.openState.delete(noteKey(c.pv.id, c.ref.id)); return; }
     if (!text && c.isNote) { t.removeMark(c.pv.id, c.ref); return; }
+    telemetry?.metric('use', 'note.act.edit');
     this.updateNote(c.pv.id, c.ref, { text, open: this.isOpen(c.pv.id, c.ref, c.mk) });
   }
 
@@ -754,6 +759,7 @@ export class AnnotLayer {
     const d = this.noteDraft;
     if (!d) return;
     this.noteDraft = null;
+    telemetry?.metric('use', 'note.act.empty_close');
     this.openState.delete(noteKey(d.pageId, '@draft'));
     const pv = this.v.views.get(d.pageId);
     if (pv) this.draw(pv); else this.layoutCards();
@@ -848,7 +854,15 @@ export class AnnotLayer {
     t.setTextSel(null);
     this.setStamp(null);
     const ref = t.addMark(p.id, this.stampMark(stamp, rect));
-    if (!stamp.image) this.rememberStampUse(stamp);
+    if (stamp.image) {
+      telemetry?.metric('use', 'imageins.act.add');
+      telemetry?.metric('use', 'imageins.res.done');
+    } else {
+      telemetry?.metric('use', 'stamp.act.place');
+      telemetry?.metric('use', 'stamp.res.done');
+      t.panel?.markApplied('stamp');
+      this.rememberStampUse(stamp);
+    }
     t.focusArea = 'view';
     this.v.scroller.focus({ preventScroll: true });
     this.selectObject({ kind: 'stamp', pageId: p.id, refId: ref.id });
@@ -896,7 +910,15 @@ export class AnnotLayer {
         if (!rect) return;
         const ref = t.addMark(p.id, make(rect));
         stamp.lastWmm = (rect[2] - rect[0]) / MM;
-        if (!stamp.image) this.rememberStampUse(stamp, stamp.lastWmm);
+        if (stamp.image) {
+          telemetry?.metric('use', 'imageins.act.add');
+          telemetry?.metric('use', 'imageins.res.done');
+        } else {
+          telemetry?.metric('use', 'stamp.act.place');
+          telemetry?.metric('use', 'stamp.res.done');
+          t.panel?.markApplied('stamp');
+          this.rememberStampUse(stamp, stamp.lastWmm);
+        }
         // 한 번 찍으면 찍은 도장을 바로 고른다(크기·회전 손잡이). Shift를 누른 채 찍으면 계속 찍는다.
         if (!ev.shiftKey && ref) {
           this.setStamp(null);
@@ -1069,6 +1091,7 @@ export class AnnotLayer {
         if (onClick && !moved) { if (ev.type !== 'pointercancel') onClick(ev); return; }
         this.preview = null;
         if (ev.type !== 'pointercancel' && marks.size) {
+          telemetry?.metric('use', 'annot.eraser.apply');
           t.groupUndo(() => {
             const removed = [];
             for (const { ref } of list) {
@@ -1230,6 +1253,15 @@ export class AnnotLayer {
     if (!ref) save({ ...mk, ...styles[0] });
     for (const style of styles.slice(1)) save({ ...(ed.ref ? o : mk), ...style });
     if (ed.ref && (o.text !== mk.text || o.x !== mk.x || o.y !== mk.y || o.w !== mk.w)) save(mk);
+    if (!ed.ref && ref) {
+      telemetry?.metric('use', 'textedit.act.box');
+      telemetry?.metric('use', 'textedit.res.done');
+      t.panel?.markApplied('textedit');
+    } else if (ed.ref && (styles.length > 0 || o.text !== mk.text)) {
+      telemetry?.metric('use', 'textedit.act.edit');
+      telemetry?.metric('use', 'textedit.res.done');
+      t.panel?.markApplied('textedit');
+    }
     if (ed.ref && !styles.length && o.text === mk.text && o.x === mk.x && o.y === mk.y && o.w === mk.w) this.redrawPage(ed.pageId);
     return ref;
   }
@@ -1247,6 +1279,7 @@ export class AnnotLayer {
     this.edit = null;
     ed.el.remove();
     closePopover();
+    telemetry?.metric('use', 'textedit.res.cancel');
     this.tab.emit('annotEdit');
     this.redrawPage(ed.pageId);
   }
@@ -1351,12 +1384,12 @@ export class AnnotLayer {
       L.appendChild(h('div', { class: 'obj-box obj-stamp-box',
         style: { width: w + 'px', height: hgt + 'px', transform: `matrix(${matrix.join(',')})` } }));
       const [, , bx, by, x, y] = matrix;
-      const gap = 22 / this.v.ppp, margin = 10 / this.v.ppp;
+      const gap = 26 / this.v.ppp, margin = 12 / this.v.ppp;
       const [pageW, pageH] = dispSize(p);
       const at = [clamp(x + matrix[0] * w / 2 - bx * gap, margin, pageW - margin),
         clamp(y + matrix[1] * w / 2 - by * gap, margin, pageH - margin)];
-      const handle = h('div', { class: 'obj-rotate ov-int', style: { left: at[0] + 'px', top: at[1] + 'px' }, title: '끌어서 회전' },
-        h('span', null, icon('rotateCw', 13)));
+      const handle = h('div', { class: 'obj-rotate ov-int', style: { left: at[0] + 'px', top: at[1] + 'px' }, title: '끌어서 회전 (Shift: 15°씩)' },
+        h('span', null, icon('rotateCw', 14)));
       handle.addEventListener('pointerdown', e => this.vectorDrag(e, pv, ent, 'rotate'));
       L.appendChild(handle);
     } else if (!line) L.appendChild(this.v.rectEl(p, markBounds(mk), 'obj-box'));
@@ -1598,8 +1631,12 @@ export class AnnotLayer {
   }
 
   async cropImage(ent) {
+    telemetry?.metric('use', 'imageins.act.crop');
     const out = await cropDialog(ent.mark.png);
-    if (!out) return;
+    if (!out) {
+      telemetry?.metric('use', 'imageins.res.cancel');
+      return;
+    }
     const cur = this.objectEntry(ent.object);
     if (!cur || cur.mark !== ent.mark) return;
     const p = cur.page, dr = rectToDisp(p, cur.mark.rect);
@@ -1607,6 +1644,7 @@ export class AnnotLayer {
     const ww = Math.abs(dr[2] - dr[0]) * out.fw, hh = Math.abs(dr[3] - dr[1]) * out.fh;
     const rect = [...fromDisp(p, cx - ww / 2, cy - hh / 2), ...fromDisp(p, cx + ww / 2, cy + hh / 2)];
     const nr = this.tab.groupUndo(() => this.tab.updateMark(p.id, cur.ref, { png: out.png, natural: [out.w, out.h], rect }), false, '이미지 자르기');
+    telemetry?.metric('use', 'imageins.res.done');
     this.selectObject({ kind: 'stamp', pageId: p.id, refId: nr.id });
   }
 
@@ -1631,6 +1669,8 @@ export class AnnotLayer {
     const cx = (dr[0] + dr[2]) / 2, cy = (dr[1] + dr[3]) / 2, ww = Math.abs(dr[2] - dr[0]), hh = ww * nh / nw;
     const rect = [...fromDisp(p, cx - ww / 2, cy - hh / 2), ...fromDisp(p, cx + ww / 2, cy + hh / 2)];
     const nr = this.tab.groupUndo(() => this.tab.updateMark(p.id, cur.ref, { rect, angle: 0 }), false, '이미지 원본 비율');
+    telemetry?.metric('use', 'imageins.act.reset');
+    telemetry?.metric('use', 'imageins.res.done');
     this.selectObject({ kind: 'stamp', pageId: p.id, refId: nr.id });
   }
 
@@ -1718,16 +1758,16 @@ export class AnnotLayer {
         preview: () => ({ input: () => {}, commit: color => this.setStampColor(ent, color), cancel: () => {} }) });
       colorBar = row;
       items.push({ el: row.el }, '-');
-      items.push({ icon: 'textedit', title: '도장 수정 (두 번 클릭)', run: () => this.editStampText(ent) });
+      items.push({ icon: 'textedit', cap: '수정', title: '도장 수정 (두 번 클릭)', run: () => this.editStampText(ent) });
     }
     if (mk.image) {
-      items.push({ icon: 'crop', title: '자르기', run: () => this.cropImage(ent) });
-      items.push({ icon: 'drop', title: '투명도', run: b => this.imageOpacity(ent, b) });
-      items.push({ icon: 'refresh', title: '원본 비율로 되돌리기', run: () => this.resetImage(ent) });
+      items.push({ icon: 'crop', cap: '자르기', title: '자르기', run: () => this.cropImage(ent) });
+      items.push({ icon: 'drop', cap: '투명도', title: '투명도', run: b => this.imageOpacity(ent, b) });
+      items.push({ icon: 'refresh', cap: '원래 비율', title: '원본 비율로 되돌리기', run: () => this.resetImage(ent) });
       items.push('-');
     }
-    items.push({ icon: 'docCopy', title: '복제 (Ctrl+D)', run: () => this.pasteMark(ent.page, mk, 'stamp', ent.ref) });
-    items.push({ icon: 'delete', title: '삭제 (Delete)', run: () => this.deleteObject() });
+    items.push({ icon: 'docCopy', cap: '복제', title: '복제 (Ctrl+D)', run: () => this.pasteMark(ent.page, mk, 'stamp', ent.ref) });
+    items.push({ icon: 'delete', cap: '삭제', title: '삭제 (Delete)', run: () => this.deleteObject() });
     this.showBar('stamp', ent.page.id, markBounds(mk), items, mk.image ? '이미지' : '도장');
     this.stampColors = colorBar;
   }
@@ -1791,15 +1831,18 @@ export class AnnotLayer {
   // rect: 페이지 좌표 사각형. 그 위쪽(자리가 없으면 아래쪽)에 놓는다.
   showBar(kind, pageId, rect, items, label) {
     this.hideBar();
-    const el = h('div', { class: 'fbar', role: 'toolbar', 'aria-label': label || '개체 도구' });
+    // 단추마다 cap(짧은 이름)이 있으면 아이콘 아래에 작은 글자로 보인다
+    const capt = items.some(it => it && it.cap);
+    const el = h('div', { class: 'fbar' + (capt ? ' capt' : ''), role: 'toolbar', 'aria-label': label || '개체 도구' });
     for (const it of items) {
       if (it === '-') { el.appendChild(h('span', { class: 'fb-sep' })); continue; }
       if (it.el) { el.appendChild(it.el); continue; }
-      const b = h('button', { type: 'button', class: 'fb-b', title: it.title, 'aria-label': it.title }, icon(it.icon, 18), it.text ? h('span', null, it.text) : null);
+      const b = h('button', { type: 'button', class: 'fb-b', title: it.title, 'aria-label': it.title }, icon(it.icon, 18),
+        it.cap ? h('span', { class: 'fb-cap', 'aria-hidden': 'true' }, it.cap) : it.text ? h('span', null, it.text) : null);
       b.addEventListener('click', e => { e.stopPropagation(); it.run(b); });
       el.appendChild(b);
     }
-    if (label) el.appendChild(h('span', { class: 'fb-label' }, label));
+    if (label && !capt) el.appendChild(h('span', { class: 'fb-label' }, label));
     el.addEventListener('pointerdown', e => e.stopPropagation());
     el.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); });
     this.v.content.appendChild(el);
@@ -1834,15 +1877,16 @@ export class AnnotLayer {
     const b = markBounds({ rects });
     const edit = this.v.selectionEdit(r);
     this.showBar('sel', r.p.id, b, [
-      { icon: 'copy', title: '복사 (Ctrl+C)', run: () => { t.copySelection(); this.hideBar(); toast('복사했습니다', { timeout: 1500 }); } },
-      ...(edit ? [{ icon: 'textedit', title: '텍스트 수정', run: edit }] : []),
+      // 순서: 복사·수정 | 밑줄·취소선 | 형광펜·메모·가리기
+      { icon: 'copy', cap: '복사', title: '복사 (Ctrl+C)', run: () => { t.copySelection(); this.hideBar(); toast('복사했습니다', { timeout: 1500 }); } },
+      ...(edit ? [{ icon: 'textedit', cap: '수정', title: '텍스트 수정', run: edit }] : []),
       '-',
-      { icon: 'highlight', title: '형광펜', run: () => { this.hideBar(); t.markSelection('hl'); } },
-      { icon: 'underline', title: '밑줄', run: () => { this.hideBar(); t.markSelection('ul'); } },
-      { icon: 'strike', title: '취소선', run: () => { this.hideBar(); t.markSelection('st'); } },
-      { icon: 'note', title: '메모', run: () => this.memoFromSelection() },
+      { icon: 'underline', cap: '밑줄', title: '밑줄', run: () => { this.hideBar(); t.markSelection('ul'); } },
+      { icon: 'strike', cap: '취소선', title: '취소선', run: () => { this.hideBar(); t.markSelection('st'); } },
       '-',
-      { icon: 'mask', title: '마스킹 (저장할 때 내용 삭제)', run: () => { this.hideBar(); t.markSelection('mask'); } }
+      { icon: 'highlight', cap: '형광펜', title: '형광펜', run: () => { this.hideBar(); t.markSelection('hl'); } },
+      { icon: 'note', cap: '메모', title: '메모', run: () => this.memoFromSelection() },
+      { icon: 'mask', cap: '가리기', title: '가리기 (저장할 때 내용 삭제)', run: () => { this.hideBar(); t.markSelection('mask'); } }
     ], '선택한 글자');
   }
 
@@ -1851,10 +1895,10 @@ export class AnnotLayer {
     if (!p || !info || !info.images[o.n]) return;
     const rect = info.images[o.n];
     this.showBar('image', o.pageId, rect, [
-      { icon: 'copy', title: '이미지 복사 (Ctrl+C)', run: () => t.copyImageAt(p, o.n) },
-      { icon: 'download', title: '이미지 저장…', run: () => t.saveImageAt(p, o.n) },
-      { icon: 'expand', title: '크게 보기', run: () => this.lightbox(p, o.n) },
-      { icon: 'mask', title: '이미지 가리기 (저장할 때 삭제)', run: () => { this.selectObject(null); t.addMark(p.id, { type: 'mask', rects: [rect.slice()] }); } }
+      { icon: 'copy', cap: '복사', title: '이미지 복사 (Ctrl+C)', run: () => t.copyImageAt(p, o.n) },
+      { icon: 'download', cap: '저장', title: '이미지 저장…', run: () => t.saveImageAt(p, o.n) },
+      { icon: 'expand', cap: '크게 보기', title: '크게 보기', run: () => this.lightbox(p, o.n) },
+      { icon: 'mask', cap: '가리기', title: '이미지 가리기 (저장할 때 삭제)', run: () => { this.selectObject(null); t.addMark(p.id, { type: 'mask', rects: [rect.slice()] }); telemetry?.metric('use', 'mask.mode.manual'); } }
     ], '이미지');
   }
 

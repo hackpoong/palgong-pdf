@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "팔공PDF",
   "mainBinaryName": "PalgongPDF",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "identifier": "kr.palgongpdf.app",
   "build": {
     "frontendDist": "../build-web"
@@ -33,6 +33,7 @@
     "useLocalToolsDir": true,
     "resources": {
       "icons/pdf-doc.ico": "pdf-doc.ico",
+      "icons/finder.ico": "finder.ico",
       "../resources/hwp2pdf.ps1": "hwp2pdf.ps1"
     },
     "windows": {

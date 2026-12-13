@@ -178,13 +178,14 @@ async function convertDocument(mupdf, document, progress, candidates = new Map()
     const complexTable = pages.some(page => page.diagramPicture || page.fixedLayout ||
       page.tables.reduce((count, table) => count + table.cells.length, 0) >= 80 ||
       page.tables.some(table => table.cells.some(cell => cell.tables?.length)));
+    const tableCount = pages.reduce((sum, page) => sum + (page.tables?.length || 0), 0);
     const glyphImages = pages.reduce((count, page) => count + page.glyphs.filter(g => g.picture).length, 0);
     const imagePages = pages.flatMap((page, i) => page.imagePage ? [i + 1] : []);
     progress(0.85);
     const bytes = await writeHwpx(sections, () => progress(0.85), traces);
     traces?.forEach((trace, i) => trace.finish(pages[i]));
     progress(1);
-    return { bytes, pages: count, substitutedFonts, fontChanges, complexTable, glyphImages, imagePages, ocrPages, unreadPages };
+    return { bytes, pages: count, substitutedFonts, fontChanges, complexTable, tableCount, glyphImages, imagePages, ocrPages, unreadPages };
   } finally {
     fonts.destroy();
     document.destroy();

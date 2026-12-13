@@ -15,20 +15,24 @@ import { FindBar } from './find.js';
 import { OptBar, SHAPES } from './optbar.js';
 import { textEditFonts } from './textedit.js';
 import { imageStamp, INSERT_FILTERS } from './imageins.js';
-import { telemetry } from './telemetry.js';
+import { telemetry, bucketCount, bucketRatio } from './telemetry.js';
+import { scanOcrChoice } from './engine/scan-clean.js';
 
 const imageMime = path => /\.jpe?g$/i.test(path) ? 'image/jpeg' : /\.png$/i.test(path) ? 'image/png' : '';
 import * as saver from './save.js';
 
 const EMPTY = Object.freeze([]);
 const THUMB_PX = 300;
+// 스캔 문서를 열면 저절로: 방향 확인은 이 쪽수까지, 글자 인식은 30쪽까지
+const AUTO_ORIENT_MAX = 100, AUTO_OCR_MAX = 30;
 const sourceKey = p => p.src + ':' + p.idx;
 const MARK_HISTORY = {
   hl: '형광펜 칠하기', ul: '밑줄 긋기', st: '취소선 긋기', note: '메모 추가',
   mask: '마스킹', shape: '도형 그리기', text: '글 상자 추가', textedit: '글자 수정', stamp: '도장 찍기'
 };
 const EDIT_FEATURES = new Map([
-  ...Object.entries(MARK_HISTORY).map(([id, label]) => [label, id === 'text' ? 'textedit' : id]),
+  ...Object.entries(MARK_HISTORY).map(([id, label]) => [label, id === 'text' ? 'textbox' : id]),
+  ['이미지 삽입', 'imageins'],
   ['펜 그리기', 'pen'], ['메모 수정', 'note'], ['도장 수정', 'stamp'], ['주석 삭제', 'eraser'],
   ['워터마크 추가', 'watermark'], ['워터마크 삭제', 'watermark'], ['페이지 자르기', 'crop'], ['페이지 자르기 해제', 'crop'],
   ['페이지 번호·머리글 적용', 'pnum'], ['페이지 번호·머리글 삭제', 'pnum'],
@@ -246,6 +250,7 @@ export class DocTab extends Emitter {
     this.infoPending = new Map();
     this.scanPages = new Map();
     this.ocrPages = new Map();
+    this.ocrAuto = new Set();
     this.ocrTask = null;
     this.ocrDeclined = false;
     this.ocrUnavailable = false;
@@ -263,7 +268,13 @@ export class DocTab extends Emitter {
   }
 
   get title() { return this.name; }
-  get dirty() { return !!this.hwpSource || this.model !== this.saved || (this.ocrPages.size > 0 && this.model.pages.some(p => this.ocrPages.get(sourceKey(p))?.data)); }
+  // 열 때 저절로 인식한 글자(ocrAuto)만으로는 고친 문서로 치지 않는다(저장하면 함께 들어감)
+  get dirty() {
+    return !!this.hwpSource || this.model !== this.saved || (this.ocrPages.size > 0 && this.model.pages.some(p => {
+      const key = sourceKey(p);
+      return this.ocrPages.get(key)?.data && !this.ocrAuto.has(key);
+    }));
+  }
   get icon() { return 'pdf'; }
 
   // ───────────── 화면 구성 ─────────────
@@ -300,10 +311,10 @@ export class DocTab extends Emitter {
     this.btnFind = tb('search', '찾기', '찾기 (Ctrl+F)', () => this.finder.toggle(), 'tb-action');
     this.printBtn = splitButton('인쇄', {
       icon: 'print', iconSize: 18, cls: 'tb-print tb-action', kind: '',
-      title: '전체 문서 인쇄 (Ctrl+P / Alt+P)', menuTitle: '인쇄 배치 (소책자·포스터)',
+      title: '전체 문서 인쇄 (Ctrl+P / Alt+P)', menuTitle: '인쇄 배치 (모아 찍기·포스터)',
       onClick: () => this.printDirect(),
       menu: () => [
-        { label: '소책자 인쇄 (한 장에 여러 쪽)', icon: 'twoPage', onClick: () => this.panel.show('printNup') },
+        { label: '모아 찍기 (한 장에 여러 쪽)', icon: 'twoPage', onClick: () => this.panel.show('printNup') },
         { label: '포스터 인쇄 (여러 장에 크게)', icon: 'grid', onClick: () => this.panel.show('printTile') }
       ]
     });
@@ -541,23 +552,28 @@ export class DocTab extends Emitter {
   async addSourceBytes(bytes, meta) {
     const id = meta.id || 's' + (++this.srcSeq);
     this.srcSeq = Math.max(this.srcSeq, Number(id.slice(1)));
-    let password = meta.password || null, first = true, r;
+    let password = meta.password || null, first = true, r, pwTries = 0, wasEncrypted = false;
     for (;;) {
       try {
         const args = { id, kind: meta.kind || 'pdf', password, imgOpts: meta.imgOpts || null, keepBytes: false };
         if (first && bytes) args.bytes = bytes;
         r = await this.engine.call('open', args);
+        if (wasEncrypted) {
+          telemetry?.metric('use', 'open.unlock.' + (pwTries === 0 ? '0' : pwTries === 1 ? '1' : '2+'));
+        }
         break;
       } catch (e) {
         first = false;
         if (e.code === 'PASSWORD' || e.code === 'PASSWORD_WRONG') {
+          wasEncrypted = true;
+          if (e.code === 'PASSWORD_WRONG') pwTries++;
           password = await passwordPrompt(meta.name || baseName(meta.path), e.code === 'PASSWORD_WRONG');
           if (password == null) throw Object.assign(new Error('암호 입력을 취소했습니다.'), { code: 'CANCELED' });
         } else throw e;
       }
     }
     const src = { id, path: meta.path, name: meta.name || baseName(meta.path), kind: meta.kind || 'pdf', pageCount: r.pageCount,
-      sizes: r.sizes, encrypted: r.encrypted, password, imgOpts: meta.imgOpts || null, stamp: meta.stamp, originalBytes: bytes };
+      sizes: r.sizes, encrypted: r.encrypted, docKind: r.docKind || 'unknown', password, imgOpts: meta.imgOpts || null, stamp: meta.stamp, originalBytes: bytes };
     this.sources.set(id, src);
     return src;
   }
@@ -577,9 +593,16 @@ export class DocTab extends Emitter {
     this.fileStamp = stamp || null;
     const src = await this.addSourceBytes(buf, { path: this.path, kind: 'pdf', stamp });
     this.mainSrc = src.id;
+    this.docKind = src.docKind || 'unknown';
     this.model = { pages: this.makePages(src), wm: [], pnum: null, hf: null, meta: null };
     this.saved = this.model;
     this.finishLoad();
+  }
+
+  recordDocKind(kind = this.docKind) {
+    if (this._docKindSent || this.hwpSource) return;
+    this._docKindSent = true;
+    telemetry?.docKind(kind || 'unknown');
   }
 
   finishLoad() {
@@ -590,6 +613,9 @@ export class DocTab extends Emitter {
     this.busyChanged();
     // 책갈피 읽기는 첫 쪽 렌더 요청 뒤로 보낸다(워커는 요청을 차례대로 처리하므로 첫 쪽이 먼저 그려진다).
     requestAnimationFrame(() => requestAnimationFrame(() => this.loadOutline()));
+    // 스캔 문서면 첫 화면을 그린 뒤 방향 확인·글자 인식을 뒤에서 시작한다
+    if (this.app.settings.autoScan === false) this.recordDocKind();
+    else setTimeout(() => this.autoScan().catch(() => { this.recordDocKind(); }), 900);
   }
 
   attachEngine(engine) {
@@ -638,14 +664,17 @@ export class DocTab extends Emitter {
       if (this.active) this.show();
       this.loadOutline();
       measure?.('done');
+      telemetry?.metric('use', 'engine.recover.done');
     } catch (e) {
       engine.terminate();
       if (!this.disposed && this.engine === failed) {
         measure?.('fail');
+        telemetry?.metric('use', 'engine.recover.fail');
         this.showEngineFailure(e);
       }
     } finally {
       measure?.('cancel');
+      if (this.engine !== engine) telemetry?.metric('use', 'engine.recover.cancel');
       this.replacementEngine = null;
       this.restoringEngine = false;
       this.jobEnd();
@@ -674,6 +703,7 @@ export class DocTab extends Emitter {
     this.infoPending.clear();
     this.scanPages.clear();
     this.ocrPages.clear();
+    this.ocrAuto.clear();
     this.sources.clear();
     this.srcSeq = 1;
     const src = { id, path, name: baseName(path), kind: 'pdf', pageCount: r.pageCount, sizes: r.sizes,
@@ -928,6 +958,7 @@ export class DocTab extends Emitter {
     this.viewer.an.cancelEdit();
     this.redoStack.push(this.model);
     this.setModel(this.undoStack.pop());
+    telemetry?.metric('use', 'edit.undo');
   }
 
   redo() {
@@ -937,6 +968,7 @@ export class DocTab extends Emitter {
     this.viewer.an.cancelEdit();
     this.undoStack.push(this.model);
     this.setModel(this.redoStack.pop());
+    telemetry?.metric('use', 'edit.redo');
   }
 
   // 위가 최신. redo: 되돌린(다시 실행 가능) 항목, current: 지금 상태
@@ -1085,7 +1117,10 @@ export class DocTab extends Emitter {
 
   rotate(ids, delta) {
     if (!ids.length) return;
-    this.mapPages(ids, p => Object.assign({}, p, { rot: (((p.rot || 0) + delta) % 360 + 360) % 360 }), '페이지 회전');
+    if (this.mapPages(ids, p => Object.assign({}, p, { rot: (((p.rot || 0) + delta) % 360 + 360) % 360 }), '페이지 회전')) {
+      telemetry?.metric('use', 'organize.op.rotate');
+      telemetry?.metric('use', 'organize.pages.' + bucketCount(ids.length));
+    }
   }
 
   remove(ids) {
@@ -1095,20 +1130,27 @@ export class DocTab extends Emitter {
       alertBox('삭제할 수 없습니다', '문서에는 한 페이지 이상 남아 있어야 합니다.');
       return;
     }
-    if (this.commit(m => Object.assign({}, m, { pages: m.pages.filter(p => !set.has(p.id)) }), false, '페이지 삭제')) this.undoToast(`${set.size}페이지를 삭제했습니다`);
+    if (this.commit(m => Object.assign({}, m, { pages: m.pages.filter(p => !set.has(p.id)) }), false, '페이지 삭제')) {
+      telemetry?.metric('use', 'organize.op.delete');
+      telemetry?.metric('use', 'organize.pages.' + bucketCount(set.size));
+      this.undoToast(`${set.size}페이지를 삭제했습니다`);
+    }
   }
 
   duplicate(ids) {
     const set = new Set(ids);
     if (!set.size) return;
-    this.commit(m => {
+    if (this.commit(m => {
       const pages = [];
       for (const p of m.pages) {
         pages.push(p);
         if (set.has(p.id)) pages.push(Object.assign({}, p, { id: uid('p'), marks: p.marks.map(k => Object.assign({}, k, { id: uid('m') })) }));
       }
       return Object.assign({}, m, { pages });
-    }, false, '페이지 복제');
+    }, false, '페이지 복제')) {
+      telemetry?.metric('use', 'organize.op.dup');
+      telemetry?.metric('use', 'organize.pages.' + bucketCount(set.size));
+    }
   }
 
   // ids: 옮길 페이지, index: 나머지 페이지 기준 삽입 위치
@@ -1118,7 +1160,10 @@ export class DocTab extends Emitter {
     const rest = this.model.pages.filter(p => !set.has(p.id));
     const pages = [...rest.slice(0, index), ...moving, ...rest.slice(index)];
     if (pages.every((p, i) => p === this.model.pages[i])) return;
-    this.commit(m => Object.assign({}, m, { pages }), false, '페이지 이동');
+    if (this.commit(m => Object.assign({}, m, { pages }), false, '페이지 이동')) {
+      telemetry?.metric('use', 'organize.op.move');
+      telemetry?.metric('use', 'organize.pages.' + bucketCount(moving.length));
+    }
   }
 
   async makeBlankPage(size) {
@@ -1140,6 +1185,8 @@ export class DocTab extends Emitter {
         return blank ? (before ? [blank, p] : [p, blank]) : [p];
       });
       if (!this.commit(m => ({ ...m, pages }), false, '페이지 삽입')) return false;
+      telemetry?.metric('use', 'organize.op.insert');
+      telemetry?.metric('use', 'organize.pages.' + bucketCount(blanks.size));
       const added = [...blanks.values()].map(p => p.id);
       this.setSel(added);
       this.jump(this.indexOf(added[0]));
@@ -1223,12 +1270,14 @@ export class DocTab extends Emitter {
     return this.marksOf(p).find(e => e.ref.id === refId) || null;
   }
 
-  addMark(pageId, mark) {
+  addMark(pageId, mark, opts = {}) {
     const mk = Object.assign({}, mark, { id: uid('m') });
     // 마스킹은 어느 경로(글자·박스·사진·선택 바)로 만들어도 지금 고른 마스킹펜 색을 쓴다.
     if (mk.type === 'mask' && !mk.color) mk.color = hexToRgb(this.maskColor);
-    const label = mk.type === 'ink' ? (mk.hl ? MARK_HISTORY.hl : '펜 그리기') : MARK_HISTORY[mk.type];
+    const label = mk.type === 'ink' ? (mk.hl ? MARK_HISTORY.hl : '펜 그리기') : (mk.type === 'stamp' && mk.image) ? '이미지 삽입' : MARK_HISTORY[mk.type];
     this.mapPages([pageId], p => Object.assign({}, p, { marks: [...p.marks, mk] }), label);
+    const annotKey = mk.type === 'ink' ? (mk.hl ? 'hl' : 'pen') : ['hl', 'ul', 'st', 'shape'].includes(mk.type) ? mk.type : null;
+    if (annotKey && !opts.skipTelemetry) telemetry?.metric('use', `annot.${annotKey}.apply`);
     return { id: mk.id, base: null };
   }
 
@@ -1238,6 +1287,13 @@ export class DocTab extends Emitter {
 
   removeMarks(pageId, refs) {
     if (!refs.length) return;
+    const pageObj = this.pageById(pageId);
+    const info = pageObj ? this.infoCached(pageObj) : null;
+    for (const ref of refs) {
+      const mk = ref.base == null ? pageObj?.marks.find(m => m.id === ref.id) : info?.annots?.[ref.base];
+      const ak = mk?.type === 'ink' ? (mk.hl ? 'hl' : 'pen') : ['hl', 'ul', 'st', 'shape'].includes(mk?.type) ? mk.type : null;
+      if (ak) telemetry?.metric('use', `annot.${ak}.remove`);
+    }
     const ids = new Set(refs.filter(r => r.base == null).map(r => r.id));
     const bases = refs.filter(r => r.base != null).map(r => r.base);
     this.mapPages([pageId], p => {
@@ -1254,6 +1310,8 @@ export class DocTab extends Emitter {
     const p = this.pageById(pageId);
     const kind = ref.base == null ? p?.marks.find(m => m.id === ref.id)?.type : this.infoCached(p)?.annots?.[ref.base]?.type;
     const label = kind === 'textedit' ? MARK_HISTORY.textedit : kind === 'note' ? '메모 수정' : kind === 'stamp' ? '도장 수정' : '주석 수정';
+    const ak = kind === 'ink' ? 'pen' : ['hl', 'ul', 'st', 'shape'].includes(kind) ? kind : null;
+    if (ak) telemetry?.metric('use', `annot.${ak}.change`);
     this.mapPages([pageId], p => {
       if (ref.base != null) {
         const info = this.infoCached(p);
@@ -1280,6 +1338,7 @@ export class DocTab extends Emitter {
     this.commit(m => Object.assign({}, m, {
       pages: m.pages.map(p => p.marks.some(k => k.type === 'mask') ? Object.assign({}, p, { marks: p.marks.filter(k => k.type !== 'mask') }) : p)
     }), false, '마스킹 해제');
+    telemetry?.metric('use', 'mask.res.cleared');
     this.undoToast(`마스킹 ${n}곳을 해제했습니다`);
   }
 
@@ -1374,6 +1433,7 @@ export class DocTab extends Emitter {
     if (task.stopped || !this.active) return;
     const unavailable = reason => {
       this.ocrUnavailable = true;
+      telemetry?.metric('use', 'ocr.offer.unavail');
       if (this.active) return alertBox('이 PC에서는 글자 인식을 쓸 수 없습니다', reason);
     };
     if (!available.available) return unavailable(available.reason);
@@ -1383,7 +1443,12 @@ export class DocTab extends Emitter {
       '글자가 없는 스캔 문서입니다. 글자를 인식할까요?', h('br'),
       `${ids ? '선택한 페이지' : '문서 전체'}(${pages.length}페이지)를 인식하며, 그동안에도 문서를 볼 수 있습니다.`), '인식');
     if (task.stopped) return;
-    if (!ok) { if (!ids) this.ocrDeclined = true; return; }
+    if (!ok) {
+      telemetry?.metric('use', 'ocr.offer.decline');
+      if (!ids) this.ocrDeclined = true;
+      return;
+    }
+    telemetry?.metric('use', 'ocr.offer.accept');
 
     const scans = [];
     for (const p of unique.values()) {
@@ -1432,9 +1497,138 @@ export class DocTab extends Emitter {
     return task.promise;
   }
 
+  // ───────────── 스캔 문서를 열면 저절로 ─────────────
+  // ① 쪽마다 방향을 작은 그림으로 빠르게 확인(쪽마다 방향이 다를 수 있음) → 돌아간 쪽이 있으면 알림
+  // ② 30쪽 이하면 보고 있는 쪽부터 뒤에서 글자 인식(아래 쪽 표시줄에 진행, 멈춤 가능)
+  async autoScan() {
+    if (this.autoScanStarted || this.disposed || this.loading || this.engine.dead || !this.path) {
+      this.recordDocKind();
+      return;
+    }
+    if (this.app.settings.autoScan === false) {
+      this.recordDocKind();
+      return;
+    }
+    this.autoScanStarted = true;
+    const eng = this.engine, gone = () => this.disposed || this.engine !== eng;
+    const unique = new Map();
+    for (const p of this.model.pages) if (!unique.has(sourceKey(p))) unique.set(sourceKey(p), p);
+    const all = [...unique.values()];
+    if (all.length > AUTO_ORIENT_MAX) {
+      this.recordDocKind();
+      return;
+    }
+    const curKey = sourceKey(this.model.pages[this.cur] || all[0]);
+    const at = Math.max(0, all.findIndex(p => sourceKey(p) === curKey));
+    const ordered = [...all.slice(at), ...all.slice(0, at)];
+    const scans = [];
+    for (let i = 0; i < ordered.length; i++) {
+      if (gone()) return;
+      try { if (await this.isScanPage(ordered[i])) scans.push(ordered[i]); } catch (e) { /* 확인 못 한 쪽은 건너뜀 */ }
+      // 앞의 몇 쪽이 모두 글자 있는 쪽이면 스캔 문서가 아닌 것으로 본다(보통 PDF에서 엔진을 오래 붙잡지 않게)
+      if (i === 4 && !scans.length) {
+        this.recordDocKind();
+        return;
+      }
+    }
+    this.recordDocKind(scans.length > all.length / 2 ? 'scan' : this.docKind);
+    if (!scans.length || gone()) return;
+    const status = await window.native.ocr.available().catch(() => null);
+    if (!status?.available || gone()) return;
+    const muted = (this.app.settings.orientMuted || []).includes(this.path.toLowerCase());
+    const turns = new Map();
+    if (!muted) {
+      for (const p of scans) {
+        if (gone() || this.autoScanStop) return;
+        const rotation = await this.detectTurn(p).catch(() => 0);
+        if (rotation) turns.set(sourceKey(p), { rotation, rot: p.rot || 0 });
+      }
+      if (gone()) return;
+      if (turns.size) this.offerTurns(turns);
+    }
+    this.autoOcrAllowed = scans.length <= AUTO_OCR_MAX;
+    if (this.autoOcrAllowed && !this.autoScanStop) {
+      // 돌아간 쪽은 바르게 돌린 뒤에 인식한다(그대로 두면 인식하지 않음)
+      this.autoRecognize(scans.filter(p => !turns.has(sourceKey(p))).map(p => sourceKey(p)));
+    }
+  }
+
+  // 작은 그림으로 0°·180°를 읽어 보고, 글자가 적게 읽히면 90°·270°도 읽어 가장 잘 읽히는 방향을 고른다
+  async detectTurn(p) {
+    const ocr = window.native.ocr, rot = p.rot || 0, frame = { w: p.w, h: p.h, rot };
+    const scale = 1400 / Math.max(p.w, p.h);
+    const read = async rotation => {
+      const { bytes } = await this.engine.call('ocrPng', { src: p.src, idx: p.idx, rot: (rot + rotation) % 360, box: pageBox(frame), scale });
+      return { rotation, result: await ocr.recognize(bytes.buffer).catch(() => null) };
+    };
+    const results = [await read(0), await read(180)];
+    const letters = r => (r.result?.lines || []).reduce((n, l) => n + (l.words || []).reduce((m, w) => m + (w.text || '').length, 0), 0);
+    if (Math.max(letters(results[0]), letters(results[1])) < 40) results.push(await read(90), await read(270));
+    // 저절로 묻는 것이므로 글자가 충분히 읽히고 다른 방향보다 뚜렷이 나을 때만
+    return scanOcrChoice(results, { minLetters: 30, minWords: 6, margin: 0.25 }).rotation;
+  }
+
+  offerTurns(turns) {
+    if (!this.active) { this.pendingTurns = turns; return; }
+    const nums = this.model.pages.flatMap((p, i) => { const f = turns.get(sourceKey(p)); return f && (p.rot || 0) === f.rot ? [i + 1] : []; });
+    if (!nums.length) return;
+    const list = nums.length <= 5 ? ` (${nums.join('·')}쪽)` : '';
+    this.turnToast?.dismiss();
+    this.turnsShown = turns;
+    this.turnToast = toast(`방향이 돌아간 쪽이 ${nums.length}쪽 있어요${list}. 바르게 돌릴까요?`, {
+      kind: 'plain', persistent: true, actions: [
+        { label: '바르게 돌리기', onClick: () => this.applyTurns(turns) },
+        { label: '그대로', onClick: () => { this.turnToast = null; } },
+        { label: '이 문서에서 묻지 않기', onClick: () => this.muteTurns() }
+      ]
+    });
+  }
+
+  applyTurns(turns) {
+    this.turnToast = null;
+    const ids = [], by = new Map();
+    for (const p of this.model.pages) {
+      const f = turns.get(sourceKey(p));
+      if (f && (p.rot || 0) === f.rot) { ids.push(p.id); by.set(p.id, f.rotation); }
+    }
+    if (!ids.length) return;
+    this.mapPages(ids, p => Object.assign({}, p, { rot: ((p.rot || 0) + by.get(p.id)) % 360 }), '페이지 방향 바로잡기');
+    this.undoToast(`${ids.length}페이지의 방향을 바로잡았습니다`);
+    // 바르게 돌린 쪽도 이어서 글자를 인식한다
+    if (this.autoOcrAllowed && !this.autoScanStop) {
+      const keys = [...new Set(ids.map(id => sourceKey(this.model.pages[this.indexOf(id)])))];
+      (this.ocrTask?.promise || Promise.resolve()).then(() => this.autoRecognize(keys));
+    }
+  }
+
+  muteTurns() {
+    this.turnToast = null;
+    const list = (this.app.settings.orientMuted || []).filter(x => x !== this.path.toLowerCase());
+    this.app.saveSetting('orientMuted', [this.path.toLowerCase(), ...list].slice(0, 300));
+  }
+
+  // 저절로 하는 글자 인식. 고른 쪽(원본 쪽 키)을 차례로, 이미 인식한 쪽은 건너뛴다
+  autoRecognize(keys) {
+    if (!keys.length || this.ocrTask || this.saving || this.loading || this.engine.dead || this.disposed || this.autoScanStop) return;
+    const pages = keys.map(k => this.model.pages.find(p => sourceKey(p) === k)).filter(p => p && !this.ocrPages.has(sourceKey(p)));
+    if (!pages.length) return;
+    const task = { stopped: false, changed: false, auto: true };
+    this.ocrTask = task;
+    task.promise = this.ocrLoop(task, pages, new Set(), () => { this.ocrUnavailable = true; })
+      .catch(() => {})
+      .finally(() => {
+        this.ocrTask = null;
+        this.viewer.showOcrProgress();
+        this.emit('ocrprogress');
+        if (task.changed && !this.engine.dead) this.emit('ocr');
+      });
+    return task.promise;
+  }
+
   // 인식 결과 지우기(그 쪽은 다시 스캔 상태로)
   clearOcr(p) {
     const key = sourceKey(p);
+    this.ocrAuto.delete(key);
     if (!this.ocrPages.delete(key)) return;
     this.emit('info', key);
     this.emit('ocr');
@@ -1445,16 +1639,23 @@ export class DocTab extends Emitter {
   async ocrLoop(task, scans, textPages, unavailable) {
     if (!scans.length) return;
     const measure = telemetry?.begin('ocr');
+    const stat = { engineRecorded: false, hit: 0, processed: 0 };
     try {
-      const complete = await this.recognizeScans(task, scans, textPages, unavailable);
+      const complete = await this.recognizeScans(task, scans, textPages, unavailable, stat);
       measure?.(task.stopped ? 'cancel' : complete ? 'done' : 'fail', this.fileSize, scans.length);
+      if (stat.processed > 0) {
+        telemetry?.metric('use', 'ocr.hit.' + bucketRatio(stat.hit, stat.processed));
+      }
+      if (task.stopped) {
+        telemetry?.metric('use', 'ocr.partial.' + bucketRatio(stat.processed, scans.length));
+      }
     } catch (error) {
       measure?.(task.stopped ? 'cancel' : 'fail');
       throw error;
     }
   }
 
-  async recognizeScans(task, scans, textPages, unavailable) {
+  async recognizeScans(task, scans, textPages, unavailable, stat) {
     const native = window.native.ocr;
     let t0 = performance.now(), doneCount = 0;
     // 쪽당 걸린 시간을 기억해 찾기 창의 「예상 소요 시간」에 쓴다.
@@ -1478,20 +1679,35 @@ export class DocTab extends Emitter {
       const scale = 2800 / Math.max(p.w, p.h);
       const { bytes, offset } = await this.engine.call('ocrPng', { src: p.src, idx: p.idx, rot: frame.rot, box: pageBox(frame), scale });
       if (task.stopped) return;
+      const pageT0 = performance.now();
       const result = await native.recognize(bytes.buffer);
       if (task.stopped) return;
       if (!result.ok) {
-        if (result.available === false) { unavailable(result.reason); return false; }
+        if (result.available === false) {
+          telemetry?.metric('use', 'ocr.engine.none');
+          unavailable(result.reason);
+          return false;
+        }
         throw new Error(result.reason);
       }
+      if (stat && !stat.engineRecorded) {
+        stat.engineRecorded = true;
+        telemetry?.metric('use', result.korean ? 'ocr.engine.ko' : 'ocr.engine.profile');
+      }
+      telemetry?.ms('ocr', performance.now() - pageT0);
       const lines = result.lines.map(line => line.words.filter(w => w.text && w.w > 0 && w.h > 0).map(w => ({
         text: w.text,
         rect: [(w.x + offset[0]) / scale, (w.y + offset[1]) / scale,
           (w.x + w.w + offset[0]) / scale, (w.y + w.h + offset[1]) / scale]
       }))).filter(line => line.length);
+      if (stat) {
+        stat.processed++;
+        if (lines.length) stat.hit++;
+      }
       const data = lines.length ? { page: frame, lines, angle: result.angle } : null;
       if (!data && textPages.has(key)) { this.emit('info', key); continue; } // 글자 있는 쪽은 원래 글자를 그대로 둔다.
       this.ocrPages.set(key, { data, info: data ? mergeOcr(info, data) : info });
+      if (task.auto) this.ocrAuto.add(key); else this.ocrAuto.delete(key);
       doneCount++;
       this.emit('ocrprogress', i + 1, scans.length);
       if (data) {
@@ -1521,7 +1737,9 @@ export class DocTab extends Emitter {
     return Math.max(1, Math.round(n * (this.app.settings.ocrMsPerPage || 1500) / 1000));
   }
 
-  stopOcr() {
+  // byUser: 사람이 「중지」를 눌렀으면 이 문서에서는 다시 저절로 인식하지 않는다(저장 등으로 멈춘 것은 아님)
+  stopOcr(byUser = false) {
+    if (byUser) this.autoScanStop = true;
     if (!this.ocrTask) return;
     this.ocrTask.stopped = true;
     this.viewer.showOcrProgress();
@@ -1557,11 +1775,17 @@ export class DocTab extends Emitter {
     const rects = rangeRects(r.info, r.lo, r.hi, type === 'mask' ? 0.6 : 0);
     if (!rects.length) return;
     this.setTextSel(null);
-    if (type === 'mask') this.addMark(r.p.id, { type: 'mask', rects });
+    if (type === 'mask') {
+      this.addMark(r.p.id, { type: 'mask', rects });
+      telemetry?.metric('use', 'mask.mode.manual');
+    }
     else if (type === 'hl') this.addMark(r.p.id, { type: 'hl', rects, color: hexToRgb(this.hlPen.color), opacity: 1, hl: true, text: '' });
-    else this.groupUndo(() => {
-      for (const [color, rects] of rectsByTextColor(r.info, r.lo, r.hi)) this.addMark(r.p.id, { type, rects, color, text: '' });
-    });
+    else {
+      this.groupUndo(() => {
+        for (const [color, rects] of rectsByTextColor(r.info, r.lo, r.hi)) this.addMark(r.p.id, { type, rects, color, text: '' }, { skipTelemetry: true });
+      });
+      if (type === 'ul' || type === 'st') telemetry?.metric('use', `annot.${type}.apply`);
+    }
   }
 
   async selectAllText() {
@@ -1572,42 +1796,59 @@ export class DocTab extends Emitter {
   }
 
   async saveImageAt(p, n) {
+    telemetry?.metric('use', 'images.act.save1');
     try {
       const r = await this.engine.call('extractImage', { src: p.src, idx: p.idx, n });
       const def = await saver.defaultSavePath(this.app, dirName(this.path), `${stripExt(this.name)}_이미지.png`);
       const file = await window.native.saveDialog({ title: '이미지 저장', defaultPath: def, filters: [{ name: 'PNG 이미지', extensions: ['png'] }] });
-      if (!file) return;
+      if (!file) { telemetry?.metric('use', 'images.res.cancel'); return; }
       const w = await window.native.write(file, r.bytes);
-      if (!w.ok) return saver.explainError('저장하지 못했습니다', w);
+      if (!w.ok) { telemetry?.metric('use', 'images.res.fail'); return saver.explainError('저장하지 못했습니다', w); }
+      telemetry?.metric('use', 'images.res.done');
       saver.rememberSaveDir(this.app, dirName(file));
       saver.doneToast(this, '이미지를 저장했습니다', file);
     } catch (e) {
+      telemetry?.metric('use', 'images.res.fail');
       errorBox('이미지를 저장하지 못했습니다', e);
     }
   }
 
   async copyImageAt(p, n) {
+    telemetry?.metric('use', 'images.act.copy1');
     try {
       const r = await this.engine.call('extractImage', { src: p.src, idx: p.idx, n });
       const okv = await window.native.copyImage(r.bytes);
+      telemetry?.metric('use', okv ? 'images.res.done' : 'images.res.fail');
       if (okv) toast('이미지를 복사했습니다');
       else toastError('이미지를 복사하지 못했습니다');
     } catch (e) {
+      telemetry?.metric('use', 'images.res.fail');
       if (e.code !== 'ENGINE_TIMEOUT') alertBox('이미지를 복사하지 못했습니다', e.message);
     }
   }
 
   async copyImageText(p, n) {
+    telemetry?.metric('use', 'images.act.ocr');
     try {
       const { bytes } = await this.engine.call('extractImage', { src: p.src, idx: p.idx, n });
       const result = await window.native.ocr.recognize(bytes.buffer);
       if (!result.ok) throw new Error(result.reason);
+      telemetry?.metric('use', result.korean ? 'ocr.engine.ko' : 'ocr.engine.profile');
       const text = result.lines.map(line => line.words.map(word => word.text).join(' ')).join('\r\n').trim();
       if (text) {
-        if (await window.native.copyText(text)) toast(`글자 ${Array.from(text).length}자를 복사했어요`);
-        else toastError('글자를 복사하지 못했습니다');
-      } else toast('읽을 글자가 없어요', { kind: 'plain' });
+        if (await window.native.copyText(text)) {
+          telemetry?.metric('use', 'images.res.done');
+          toast(`글자 ${Array.from(text).length}자를 복사했어요`);
+        } else {
+          telemetry?.metric('use', 'images.res.fail');
+          toastError('글자를 복사하지 못했습니다');
+        }
+      } else {
+        telemetry?.metric('use', 'images.res.done');
+        toast('읽을 글자가 없어요', { kind: 'plain' });
+      }
     } catch (e) {
+      telemetry?.metric('use', 'images.res.fail');
       if (e.code !== 'ENGINE_TIMEOUT') errorBox('글자 인식', e);
     }
   }
@@ -1622,7 +1863,13 @@ export class DocTab extends Emitter {
   }
 
   setView(patch) {
+    const prev = { ...this.view };
     Object.assign(this.view, patch);
+    if ('two' in patch || 'cont' in patch || 'mode' in patch) {
+      if (this.view.two && this.view.two !== prev.two) telemetry?.metric('use', 'view.mode.two');
+      else if (this.view.cont && this.view.cont !== prev.cont) telemetry?.metric('use', 'view.mode.cont');
+      else if (!this.view.two && !this.view.cont) telemetry?.metric('use', 'view.mode.single');
+    }
     this.emit('view');
     this.app.rememberView(this);
   }
@@ -1955,12 +2202,14 @@ export class DocTab extends Emitter {
   onActivate() {
     this.active = true;
     this.show();
+    if (this.pendingTurns) { const t = this.pendingTurns; this.pendingTurns = null; this.offerTurns(t); }
   }
 
   show() {
     this.el.hidden = false;
     if (this.loading) return;
     if (this.panel.tool === 'stamp') this.panel.cur?.refresh();
+    this.panel.cur?.activate?.();
     if (this.mode === 'doc') { this.viewer.onShow(); this.sideGrid.onShow(); }
     else this.grid.onShow();
     this.viewer.an.textEdit.offerOcr();
@@ -1970,6 +2219,8 @@ export class DocTab extends Emitter {
 
   onDeactivate(keepVisible = false) {
     this.active = false;
+    // 다른 탭에 「바르게 돌릴까요?」가 남지 않게, 다시 돌아오면 또 묻는다
+    if (this.turnToast?.isConnected) { this.turnToast.dismiss(); this.turnToast = null; this.pendingTurns = this.turnsShown; }
     this.panel.cur?.closeBatch?.();
     this.panel.cur?.deactivate?.();
     this.gwannae?.overlay.hidePill();
@@ -1989,12 +2240,18 @@ export class DocTab extends Emitter {
       return this.gwanoe.requestClose();
     }
     if (this.gwannae?.state) {
-      if (this.gwannae.exporting || this.gwannae.busy || this.gwannae.loadingEvidence) return false;
+      if (this.gwannae.exporting || this.gwannae.busy || this.gwannae.loadingEvidence) {
+        toast(`${this.name} 문서에서 작업 중이라 아직 닫을 수 없습니다. 끝난 뒤 다시 닫아 주세요.`, { kind: 'plain' });
+        return false;
+      }
       this.viewer.an.commitEdit();
       return this.gwannae.requestClose();
     }
     if (this.job) {
-      if (this.job.writing) return false;
+      if (this.job.writing) {
+        toast(`${this.name} 문서를 저장하는 중입니다. 끝난 뒤 다시 닫아 주세요.`, { kind: 'plain' });
+        return false;
+      }
       const action = this.job.title || '저장';
       const okv = await confirmBox('작업 중입니다', `${this.name} 문서의 ${action} 작업이 진행 중입니다. 작업을 취소하고 닫을까요?`, '취소하고 닫기', { danger: true });
       if (!okv) return false;
@@ -2019,13 +2276,23 @@ export class DocTab extends Emitter {
         { label: '취소', value: 'cancel' }
       ]
     }).result;
-    if (v === 'discard') return true;
-    if (v === 'save') return await this.saveCurrent();
+    if (v === 'discard') {
+      telemetry?.metric('use', 'edit.close.discard');
+      if (this.maskCount() > 0) telemetry?.metric('use', 'mask.res.unexported');
+      return true;
+    }
+    if (v === 'save') {
+      const saved = await this.saveCurrent();
+      telemetry?.metric('use', saved ? 'edit.close.save' : 'edit.close.cancel');
+      return saved;
+    }
+    telemetry?.metric('use', 'edit.close.cancel');
     return false;
   }
 
   dispose() {
     this.disposed = true;
+    this.turnToast?.dismiss();
     this.replacementEngine?.terminate();
     this.gwannae?.dispose();
     this.gwanoe?.dispose();
@@ -2146,10 +2413,20 @@ export class DocTab extends Emitter {
     if (ctrl && k === '0') { this.viewer.setZoom(null, 'page'); return true; }
     if (ctrl && k === '1') { this.viewer.setZoom(1, 'custom'); return true; }
     if (ctrl && k === '2') { this.viewer.setZoom(null, 'width'); return true; }
+    const thumbs = this.mode === 'grid' || this.focusArea === 'side';
+    const tgrid = this.mode === 'grid' ? this.grid : this.sideGrid;
+    const arrow = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[k];
+    if (ctrl && !alt && !e.shiftKey && arrow && thumbs && tgrid.keyMove(arrow[0], arrow[1])) return true;
     if (e.ctrlKey || e.altKey || e.metaKey) {
       if (ctrl && k === 'Home') { this.setCur(0); return true; }
       if (ctrl && k === 'End') { this.setCur(this.model.pages.length - 1); return true; }
       return false;
+    }
+    // 자르기 상자: Enter 적용, Esc 상자 되돌리기
+    if (this.draft?.type === 'crop' && this.mode === 'doc' && (k === 'Enter' || k === 'Escape')) {
+      const m = this.draft.m;
+      if (k === 'Enter') { this.emit('cropapply'); return true; }
+      if (m.t + m.r + m.b + m.l > 0.5) { this.setDraft(Object.assign({}, this.draft, { m: { t: 0, r: 0, b: 0, l: 0 } })); return true; }
     }
     if (k === 'Escape') {
       if (this.finder.isOpen) { this.finder.close(); return true; }
@@ -2166,6 +2443,10 @@ export class DocTab extends Emitter {
       if (k === 'Delete' && this.sel.size && (this.mode === 'grid' || this.focusArea === 'side')) { this.remove([...this.sel]); return true; }
       return false;
     }
+    // 썸네일을 누른 뒤(또는 페이지 보기에서) 화살표로 앞뒤 쪽을, Home·End·PageUp·PageDown으로 처음·끝·한 화면씩 고른다
+    if (arrow && thumbs && tgrid.keyStep(arrow[0], arrow[1], e.shiftKey)) return true;
+    const jump = { Home: 'home', End: 'end', PageUp: 'up', PageDown: 'down' }[k];
+    if (jump && thumbs && tgrid.keyJump(jump, e.shiftKey)) return true;
     if (this.mode === 'grid') {
       if (k === 'Enter' && this.sel.size === 1) { this.setCur(this.indexOf([...this.sel][0])); this.setMode('doc'); return true; }
       if (kl === 'v' || k === 'ㅍ') { this.setTool('select'); return true; }

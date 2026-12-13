@@ -2,7 +2,7 @@
 import { fetchFile } from '../doc.js';
 import { runJob } from '../engine/client.js';
 import { defaultSavePath, explainError, rememberSaveDir } from '../save.js';
-import { telemetry } from '../telemetry.js';
+import { telemetry, bucketCount } from '../telemetry.js';
 import {
   alertBox, errorBox, baseName, button, checkbox, clamp, dirName, h, icon, iconButton,
   isImagePath, IMAGE_EXTS, openDialog, showMenu, stripExt, toast
@@ -689,20 +689,28 @@ export async function openNameplateDialog(app) {
     if (!paths?.length || busy) return;
     const errors = [];
     let firstAddedIdx = -1;
+    const targetIdx = (selectedIndex >= 0 && selectedIndex < people.length) ? selectedIndex : 0;
+    const fillSelected = paths.length === 1 && people[targetIdx] && !people[targetIdx].photo;
     for (const path of paths) {
       if (closed) return;
       try {
         const photo = await loadPhoto(path);
         if (closed) { URL.revokeObjectURL(photo.url); return; }
-        const emptyIdx = people.findIndex(isRowEmpty);
         const autoName = autoNameFromPath(path);
-        if (emptyIdx >= 0) {
-          people[emptyIdx].photo = photo;
-          if (!people[emptyIdx].name.trim() && autoName) people[emptyIdx].name = autoName;
-          if (firstAddedIdx < 0) firstAddedIdx = emptyIdx;
+        if (fillSelected) {
+          people[targetIdx].photo = photo;
+          if (!people[targetIdx].name.trim() && autoName) people[targetIdx].name = autoName;
+          firstAddedIdx = targetIdx;
         } else {
-          people.push({ name: autoName, job: '', photo });
-          if (firstAddedIdx < 0) firstAddedIdx = people.length - 1;
+          const emptyIdx = people.findIndex(isRowEmpty);
+          if (emptyIdx >= 0) {
+            people[emptyIdx].photo = photo;
+            if (!people[emptyIdx].name.trim() && autoName) people[emptyIdx].name = autoName;
+            if (firstAddedIdx < 0) firstAddedIdx = emptyIdx;
+          } else {
+            people.push({ name: autoName, job: '', photo });
+            if (firstAddedIdx < 0) firstAddedIdx = people.length - 1;
+          }
         }
       } catch (err) {
         errors.push(`${baseName(path)}\n${err.message}`);
@@ -726,6 +734,7 @@ export async function openNameplateDialog(app) {
       if (!isRowEmpty(people[i])) activeIndices.push(i);
     }
     if (!activeIndices.length) {
+      telemetry?.metric('use', 'nameplate.val.invalid');
       selectRow(0);
       rowRefs[0]?.tr.scrollIntoView({ block: 'nearest' });
       rowRefs[0]?.photoBtn.focus();
@@ -739,12 +748,14 @@ export async function openNameplateDialog(app) {
         : !p.job.trim() ? ref?.jobInp
         : null;
       if (badEl) {
+        telemetry?.metric('use', 'nameplate.val.invalid');
         selectRow(idx);
         ref?.tr.scrollIntoView({ block: 'nearest' });
         badEl.focus();
         return null;
       }
     }
+    telemetry?.metric('use', 'nameplate.val.ok');
     return activeIndices.map(i => people[i]);
   }
 
@@ -803,6 +814,8 @@ export async function openNameplateDialog(app) {
         actions: [{ label: '폴더 열기', onClick: () => window.native.reveal(dest) }]
       });
       measure?.('done');
+      telemetry?.metric('use', 'nameplate.out.pdf');
+      telemetry?.metric('use', 'nameplate.pages.' + bucketCount(Math.ceil(list.length / platesPerPage(size))));
     } catch (err) {
       measure?.(err.code === 'CANCELED' ? 'cancel' : 'fail');
       if (!closed && err.code !== 'CANCELED') {
@@ -873,16 +886,23 @@ export async function openNameplateDialog(app) {
       const res = await window.native.printDirect(selectedPrinter || null);
       if (res?.ok) {
         measure?.('done', undefined, sheets.length);
+        telemetry?.metric('use', 'nameplate.out.print');
+        telemetry?.metric('use', 'nameplate.pages.' + bucketCount(sheets.length));
+        telemetry?.metric('use', 'print.direct.done');
         toast(`인쇄를 보냈습니다 · ${sheets.length}장`);
       } else if (res?.canceled) {
         measure?.('cancel');
       } else {
         measure?.('fail');
+        telemetry?.metric('use', 'print.direct.fail');
         await errorBox('인쇄하지 못했습니다', new Error(res?.message || '프린터에 인쇄를 보내지 못했습니다.'));
       }
     } catch (err) {
       measure?.(err.code === 'CANCELED' ? 'cancel' : 'fail');
-      if (err.code !== 'CANCELED') await errorBox('인쇄하지 못했습니다', err);
+      if (err.code !== 'CANCELED') {
+        telemetry?.metric('use', 'print.direct.fail');
+        await errorBox('인쇄하지 못했습니다', err);
+      }
     } finally {
       stage.remove();
       styleEl.remove();

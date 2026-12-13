@@ -1,6 +1,6 @@
 [package]
 name = "onpdf"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 
 [[bin]]
@@ -12,11 +12,14 @@ tauri-build = { version = "2", features = [] }
 sha2 = "0.10"
 
 [dependencies]
+finder-core = { path = "../crates/finder-core" }
 # 기본 기능 중 "compression"(내장 자산 brotli 압축)을 뺀다: 요청마다 푸는 비용이 사라져 시작이 빨라진다.
 # exe는 커지지만 설치본(LZMA)은 거의 그대로다. tray-icon은 빠른 시작(상주)용.
 tauri = { version = "2", default-features = false, features = ["wry", "common-controls-v6", "dynamic-acl", "tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 drag = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,29 +47,44 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Printing",
+  "Win32_Globalization",
+  "Win32_NetworkManagement_NetManagement",
+  "Win32_Networking_WinHttp",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_LibraryLoader",
   "Win32_System_DataExchange",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Memory",
+  "Win32_System_Ole",
   "Win32_System_Performance",
   "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_RemoteDesktop",
   "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
 ] }
 
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = "s"
+# 팔공 업무도구: abort 유지(설치 파일 약 1MB 작음). 문서 속을 읽는 일(색인·OCR·미리보기)은 모두 작업 프로세스(--finder-worker)에서
+# 하므로 고장 난 문서 때문에 편집 중인 PDF가 날아가지 않는다.
 panic = "abort"
 strip = "debuginfo" # 기호까지 지우면 업데이터가 설치 파일 종류(__TAURI_BUNDLE_TYPE)를 못 찾는다
+
+# 팔공 업무도구: Finder 색인·검색 코드만 속도 위주로(색인 약 13% 빠름, 설치 파일 1~2MB 늘어남)
+[profile.release.package.finder-core]
+opt-level = 3

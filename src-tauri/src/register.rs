@@ -320,10 +320,18 @@ pub fn self_uninstall() -> Result<&'static str, String> {
 }
 
 pub fn handle_setup_flag(argv: &[String]) -> bool {
+    if let Some(i) = argv.iter().position(|a| a == "--components") {
+        crate::state::write_components(argv.get(i + 1).map(String::as_str).unwrap_or(""));
+        return true;
+    }
     let Some(flag) = argv.iter().find(|a| {
         matches!(
             a.as_str(),
-            "--register" | "--unregister" | "--set-default" | "--uninstall"
+            "--register"
+                | "--unregister"
+                | "--set-default"
+                | "--uninstall"
+                | "--cleanup-finder-data"
         )
     }) else {
         return false;
@@ -341,6 +349,9 @@ pub fn handle_setup_flag(argv: &[String]) -> bool {
         }
         "--unregister" => {
             let _ = unregister();
+        }
+        "--cleanup-finder-data" => {
+            cleanup_moved_finder_data(&crate::state::user_data_dir());
         }
         "--set-default" => {
             if !exe.is_empty() {
@@ -427,5 +438,125 @@ pub async fn app_set_default() -> SetDefaultResult {
             opened: None,
             message: Some(e.to_string()),
         },
+    }
+}
+
+/// 제거 시 「앱 데이터도 지우기」가 켜져 있으면 location.json이 가리키는 옮긴 색인 폴더의 Finder 파일만 정리한다.
+pub fn cleanup_moved_finder_data(app_data_dir: &std::path::Path) {
+    let finder_base = app_data_dir.join("finder");
+    let loc_path = finder_base.join("location.json");
+    let Ok(raw) = std::fs::read_to_string(&loc_path) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(target) = v
+        .get("dataDir")
+        .and_then(|d| d.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let moved_dir = std::path::PathBuf::from(target);
+    if !moved_dir.is_dir() {
+        return;
+    }
+    if finder_core::paths::normalize_for_compare(&moved_dir)
+        == finder_core::paths::normalize_for_compare(&finder_base)
+    {
+        return;
+    }
+
+    const FINDER_FILES: &[&str] = &[
+        "index.db",
+        "index.db-wal",
+        "index.db-shm",
+        "index.db-journal",
+        "index.db.copying",
+        "settings.json",
+        "settings.json.tmp",
+        "window.json",
+        "location.json",
+        ".migrated-from-standalone",
+        ".cleanup_old",
+        "fast_index.log",
+    ];
+    for name in FINDER_FILES {
+        let p = moved_dir.join(name);
+        if p.is_file() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let cache_dir = moved_dir.join("preview_cache");
+    if cache_dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+    let _ = std::fs::remove_dir(&moved_dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_moved_finder_data;
+
+    #[test]
+    fn cleanup_removes_clean_moved_finder_dir() {
+        let root = std::path::PathBuf::from(r"D:\Dev\ONpdf-work\v110\tmp\cleanup-finder-clean");
+        let _ = std::fs::remove_dir_all(&root);
+        let app_data = root.join("app_data");
+        let moved = root.join("moved_idx");
+        std::fs::create_dir_all(app_data.join("finder")).unwrap();
+        std::fs::create_dir_all(moved.join("preview_cache")).unwrap();
+        std::fs::write(moved.join("preview_cache").join("p.png"), b"png").unwrap();
+        for f in ["index.db", "index.db-wal", "settings.json", "window.json"] {
+            std::fs::write(moved.join(f), b"x").unwrap();
+        }
+        std::fs::write(
+            app_data.join("finder").join("location.json"),
+            serde_json::json!({ "dataDir": moved.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+
+        cleanup_moved_finder_data(&app_data);
+        assert!(!moved.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_preserves_unrelated_files_in_mixed_moved_dir() {
+        let root = std::path::PathBuf::from(r"D:\Dev\ONpdf-work\v110\tmp\cleanup-finder-mixed");
+        let _ = std::fs::remove_dir_all(&root);
+        let app_data = root.join("app_data");
+        let moved = root.join("mixed_idx");
+        std::fs::create_dir_all(app_data.join("finder")).unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("index.db"), b"db").unwrap();
+        std::fs::write(moved.join("settings.json"), b"{}").unwrap();
+        std::fs::write(moved.join("keep.txt"), b"user file").unwrap();
+        std::fs::write(
+            app_data.join("finder").join("location.json"),
+            serde_json::json!({ "dataDir": moved.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+
+        cleanup_moved_finder_data(&app_data);
+        assert!(moved.is_dir());
+        assert!(!moved.join("index.db").exists());
+        assert!(!moved.join("settings.json").exists());
+        assert!(moved.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_ignores_missing_or_invalid_location_json() {
+        let root = std::path::PathBuf::from(r"D:\Dev\ONpdf-work\v110\tmp\cleanup-finder-noop");
+        let _ = std::fs::remove_dir_all(&root);
+        let app_data = root.join("app_data");
+        std::fs::create_dir_all(app_data.join("finder")).unwrap();
+        cleanup_moved_finder_data(&app_data);
+        std::fs::write(app_data.join("finder").join("location.json"), "not json").unwrap();
+        cleanup_moved_finder_data(&app_data);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

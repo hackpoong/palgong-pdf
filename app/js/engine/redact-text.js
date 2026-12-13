@@ -131,12 +131,13 @@ function splitText(source, resources, form) {
     if (word === 'Do' && !form(name(operands[0]?.word))) return null;
     if (['Tj', 'TJ', "'", '"'].includes(word)) {
       const last = operands.at(-1);
+      if (word === '"' && (operands.length !== 3 || !number.test(operands[0]?.word) || !number.test(operands[1]?.word))) return null;
+      if (word === "'" && operands.length !== 1) return null;
       const items = word === 'TJ' ? last?.items : last?.bytes == null ? null : [last];
       const ops = items && textOps(items, font);
       if (ops == null) return null;
       let prefix = '';
-      if (word === '"' && number.test(operands[0]?.word) && number.test(operands[1]?.word))
-        prefix = operands[0].word + ' Tw ' + operands[1].word + ' Tc ';
+      if (word === '"') prefix = operands[0].word + ' Tw ' + operands[1].word + ' Tc ';
       if (word === "'" || word === '"') prefix += 'T*\n';
       edits.push({ start: operands[0].start, end: offset, ops: prefix + ops });
     }

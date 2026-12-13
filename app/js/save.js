@@ -6,7 +6,7 @@ import {
   baseName, dirName, stripExt, fmtBytes, pdfPasswordForm
 } from './ui.js';
 import { dispSize } from './engine/shared.js';
-import { telemetry } from './telemetry.js';
+import { telemetry, bucketCount, bucketRatio } from './telemetry.js';
 
 const native = () => window.native;
 const IMAGE_EXPORT_DPIS = [72, 96, 150, 200, 300, 600];
@@ -46,8 +46,10 @@ export function doneToast(tab, text, file, o = {}) {
   const app = tab ? tab.app : o.app;
   const actions = [];
   if (file) {
-    const isPdf = /\.pdf$/i.test(file);
-    actions.push({ label: o.openLabel || '결과 열기', onClick: () => { if (isPdf && app) app.openPath(file); else native().openPath(o.openTarget || file); } });
+    if (o.showOpen !== false) {
+      const isPdf = /\.pdf$/i.test(file);
+      actions.push({ label: o.openLabel || '결과 열기', onClick: () => { if (isPdf && app) app.openPath(file); else native().openPath(o.openTarget || file); } });
+    }
     actions.push({ label: '폴더 열기', onClick: () => native().reveal(file) });
   }
   toast(text, { actions, title: o.title || file || text, notes: o.notes });
@@ -245,19 +247,34 @@ export async function resolveOverwriteConflict(tab, file, saveAsDialog, requireE
       { label: '취소', value: 'cancel' }
     ]
   }).result;
-  if (choice === 'overwrite') return { action: 'write', file };
+  if (choice === 'overwrite') {
+    telemetry?.metric('use', 'save.conflict.overwrite');
+    return { action: 'write', file };
+  }
   if (choice === 'as') {
     const picked = await saveAsDialog();
-    if (!picked) return { action: 'cancel' };
+    if (!picked) {
+      telemetry?.metric('use', 'save.conflict.cancel');
+      return { action: 'cancel' };
+    }
+    telemetry?.metric('use', 'save.conflict.rename');
     return { action: 'write', file: picked };
   }
+  telemetry?.metric('use', 'save.conflict.cancel');
   return { action: 'cancel' };
 }
 
 export async function commitSaved(tab, file, bytes, password) {
   const w = await native().write(file, bytes);
+  telemetry?.metric('use', w.ok ? 'save.write.done' : 'save.write.fail');
   if (!w.ok) throw Object.assign(new Error(w.message), { code: w.code });
-  await tab.reloadFrom(file, bytes, password);
+  try {
+    await tab.reloadFrom(file, bytes, password);
+    telemetry?.metric('use', 'save.reload.done');
+  } catch (e) {
+    telemetry?.metric('use', 'save.reload.fail');
+    throw e;
+  }
   tab.sessionSavePath = file;
   tab.fileSize = w.size;
   tab.app.addRecent(file, tab.model.pages.length, w.size);
@@ -270,6 +287,8 @@ export async function doSave(tab, file, btn, extra = {}, overwrite = false, requ
   tab.stopOcr();
   tab.viewer.an.commitEdit();
   const job = beginSave(tab, btn, '저장 중…', 'save', undefined, extra.compress ? 'compress' : null);
+  const origSize = tab.fileSize || 0;
+  const hadMasks = tab.maskCount() > 0;
   try {
     const main = tab.sources.get(tab.mainSrc);
     if (main?.encrypted && !main.password && !extra.security) {
@@ -277,7 +296,9 @@ export async function doSave(tab, file, btn, extra = {}, overwrite = false, requ
       if (!security) return false;
       extra = { ...extra, security };
     }
+    let usedInc = false;
     const prepare = async () => {
+      usedInc = false;
       const spec = await tab.buildSpec(tab.model.pages, extra);
       const saved = tab.saved.pages;
       if (overwrite && main?.kind === 'pdf' && !main.encrypted && !spec.wm.length && !spec.pnum && !spec.hf &&
@@ -298,6 +319,8 @@ export async function doSave(tab, file, btn, extra = {}, overwrite = false, requ
         if (canAppend) {
           spec.pages.forEach((p, i) => { p.marks = additions[i]; });
           spec.incremental = true;
+          usedInc = true;
+          telemetry?.metric('use', 'save.inc.req');
         }
       }
       return job.run('save', spec, { onProgress: p => job.set(p * 0.94) });
@@ -312,6 +335,7 @@ export async function doSave(tab, file, btn, extra = {}, overwrite = false, requ
       extra = { ...extra, security };
       r = await prepare();
     }
+    if (usedInc) telemetry?.metric('use', r.incremental ? 'save.inc.inc' : 'save.inc.full');
     job.check();
     let pw = main?.password;
     if (extra.security && extra.security.mode === 'set') pw = extra.security.user || null;
@@ -320,12 +344,15 @@ export async function doSave(tab, file, btn, extra = {}, overwrite = false, requ
       native().saveDialog({ title: '다른 이름으로 저장', defaultPath: await saveDefault(tab) }), requireExisting);
     if (conflict.action === 'cancel') return false;
     file = conflict.file;
+    telemetry?.metric('use', 'save.kind.' + (overwrite ? 'overwrite' : 'new'));
     job.write();
     job.set(0.97);
     await commitSaved(tab, file, r.bytes, pw);
+    if (hadMasks) telemetry?.metric('use', 'mask.res.exported');
+    if (extra.compress) recordCompressMetrics(extra.compress, origSize, r.bytes.length, r.reduced);
     job.set(1);
     if (tab.app.settings.rememberDir !== false) rememberSaveDir(tab.app, dirName(file));
-    doneToast(tab, '저장했습니다 · ' + baseName(file) + (r.reduced ? ' · ' + RASTER_REDUCED : ''), file);
+    doneToast(tab, '저장했습니다 · ' + baseName(file) + (r.reduced ? ' · ' + RASTER_REDUCED : ''), file, { showOpen: false });
     job.record('done');
     return true;
   } catch (e) {
@@ -358,6 +385,30 @@ export async function saveAs(tab, btn, extra) {
   const file = await native().saveDialog({ title: '다른 이름으로 저장', defaultPath: await saveDefault(tab) });
   if (!file) return false;
   return doSave(tab, file, btn, extra || {});
+}
+
+export function recordCompressMetrics(level, origSize, outSize, reduced) {
+  telemetry?.metric('use', 'compress.preset.' + (level === 'strong' ? 'strong' : 'basic'));
+  if (origSize > 0 && outSize > 0) {
+    let ratio = 'grow';
+    if (outSize < origSize) {
+      const pct = (origSize - outSize) / origSize * 100;
+      ratio = pct < 20 ? '0-20' : pct < 50 ? '20-50' : '50+';
+    }
+    telemetry?.metric('use', 'compress.ratio.' + ratio);
+  }
+  if (reduced) telemetry?.metric('use', 'compress.dpi_down');
+}
+
+export function recordHwpxMetrics(results) {
+  for (const r of results) {
+    const total = r.pages || 0;
+    telemetry?.metric('use', 'hwpx.img.' + bucketRatio(r.imagePages || 0, total));
+    telemetry?.metric('use', 'hwpx.ocr.' + bucketRatio((r.ocrPages || []).length, total));
+    telemetry?.metric('use', 'hwpx.tables.' + bucketCount(r.tableCount || 0));
+    if (r.complexTable) telemetry?.metric('use', 'hwpx.complex_table');
+    if (r.substitutedFonts || r.fontChanges?.length) telemetry?.metric('use', 'hwpx.font_sub');
+  }
 }
 
 export function hwpxNotice(results) {
@@ -405,6 +456,8 @@ export async function saveHwpx(tab, btn, ids) {
     rememberSaveDir(tab.app, dirName(target));
     job.set(1);
     job.record('done');
+    recordHwpxMetrics([result]);
+    if (countMasks(currentPages) > 0) telemetry?.metric('use', 'mask.res.exported');
     hwpxDone(target, [result]);
     return true;
   } catch (e) {
@@ -429,6 +482,7 @@ export async function saveCurrent(tab, btn) {
   const stamp = tab.fileStamp;
   const unchanged = stamp && stat.size === stamp.size && stat.mtime === stamp.mtime;
   if (!tab.dirty && unchanged && !extra?.compress && !extra?.security && !extra?.clean) {
+    telemetry?.metric('use', 'save.kind.unchanged');
     toast('이미 저장되어 있습니다', { kind: 'plain' });
     return true;
   }
@@ -478,14 +532,21 @@ export async function copyPageImage(tab, id) {
   const page = tab.pageById(id);
   if (!page) return;
   const job = beginSave(tab, null, '이미지 복사 준비 중…');
+  telemetry?.metric('use', 'images.act.copypage');
   try {
     const spec = await tab.buildSpec([page], { raster: { dpi: printDpi(tab), format: 'png', print: true } });
     let bytes;
     await job.run('raster', spec, { onPart: part => { bytes = part.bytes; } });
     job.write();
-    if (bytes && await native().copyImage(bytes)) toast('이미지를 복사했습니다');
-    else toastError('이미지를 복사하지 못했습니다');
+    if (bytes && await native().copyImage(bytes)) {
+      telemetry?.metric('use', 'images.res.done');
+      toast('이미지를 복사했습니다');
+    } else {
+      telemetry?.metric('use', 'images.res.fail');
+      toastError('이미지를 복사하지 못했습니다');
+    }
   } catch (e) {
+    telemetry?.metric('use', e.code === 'CANCELED' ? 'images.res.cancel' : 'images.res.fail');
     if (e.code !== 'CANCELED') explainError('이미지를 복사하지 못했습니다', e);
   } finally {
     job.done();
@@ -525,9 +586,13 @@ export async function exportPdf(tab, ids, btn) {
     rememberSaveDir(tab.app, dirName(dest));
     doneToast(tab, `${pages.length}페이지를 저장했습니다 · ${baseName(dest)}`, dest);
     job.record('done');
+    telemetry?.metric('use', 'export.pages.' + bucketCount(pages.length));
+    telemetry?.metric('use', 'export.res.all');
+    if (countMasks(pages) > 0) telemetry?.metric('use', 'mask.res.exported');
     return true;
   } catch (e) {
     job.record(e.code === 'CANCELED' ? 'cancel' : 'fail');
+    telemetry?.metric('use', 'export.res.zero');
     reportError('저장하지 못했습니다', e);
     return false;
   } finally {
@@ -583,6 +648,7 @@ export async function exportImages(tab, ids, btn) {
   if (tab.job) return false;
   tab.stopOcr();
   const job = beginSave(tab, btn, '이미지로 저장하는 중…', 'pdf2img', pages.length);
+  telemetry?.metric('use', 'pdf2img.fmt.' + (opt.format === 'jpg' ? 'jpeg' : 'png'));
   const written = [];
   let reduced = false;
   try {
@@ -597,8 +663,12 @@ export async function exportImages(tab, ids, btn) {
     const result = written.length === 1 ? `이미지를 저장했습니다 · ${baseName(written[0])}` : `이미지 ${written.length}개를 저장했습니다`;
     doneToast(tab, result + (reduced ? ' · ' + RASTER_REDUCED : ''), written[0]);
     job.record('done');
+    if (reduced) telemetry?.metric('use', 'pdf2img.dpi_down');
+    telemetry?.metric('use', 'pdf2img.files.' + bucketCount(written.length));
+    if (countMasks(pages) > 0) telemetry?.metric('use', 'mask.res.exported');
     return true;
   } catch (e) {
+    if (written.length > 0) telemetry?.metric('use', 'pdf2img.files.' + bucketCount(written.length));
     job.record(e.code === 'CANCELED' ? 'cancel' : 'fail');
     reportPartial('이미지로 저장하지 못했습니다', e, written);
     return false;
@@ -621,6 +691,7 @@ export async function splitSave(tab, parts, btn) {
   if (tab.job) return false;
   tab.stopOcr();
   const job = beginSave(tab, btn, '나누는 중…', 'split', all.length);
+  telemetry?.metric('use', 'export.pages.' + bucketCount(all.length));
   const written = [];
   try {
     const spec = await tab.buildSpec(all, { security });
@@ -632,8 +703,13 @@ export async function splitSave(tab, parts, btn) {
     rememberSaveDir(tab.app, folder);
     doneToast(tab, `파일 ${written.length}개로 나누어 저장했습니다`, written[0]);
     job.record('done');
+    telemetry?.metric('use', 'export.files.' + bucketCount(written.length));
+    telemetry?.metric('use', 'export.res.' + (written.length === parts.length ? 'all' : written.length > 0 ? 'partial' : 'zero'));
+    if (countMasks(all) > 0) telemetry?.metric('use', 'mask.res.exported');
     return true;
   } catch (e) {
+    telemetry?.metric('use', 'export.files.' + bucketCount(written.length));
+    telemetry?.metric('use', 'export.res.' + (written.length > 0 ? 'partial' : 'zero'));
     job.record(e.code === 'CANCELED' ? 'cancel' : 'fail');
     reportPartial('나누어 저장하지 못했습니다', e, written);
     return false;
@@ -650,6 +726,7 @@ export async function extractImages(tab, btn, keys) {
   if (tab.job) return false;
   tab.stopOcr();
   const job = beginSave(tab, btn, '이미지를 꺼내는 중…', 'images');
+  telemetry?.metric('use', 'images.act.extract');
   const written = [];
   const stem = stripExt(tab.name);
   try {
@@ -662,9 +739,11 @@ export async function extractImages(tab, btn, keys) {
     if (!written.length) alertBox('이미지가 없습니다', '이 문서에는 꺼낼 수 있는 이미지가 없습니다.');
     else doneToast(tab, `문서 안의 이미지 ${written.length}개를 저장했습니다`, written[0]);
     job.record('done');
+    telemetry?.metric('use', 'images.res.done');
     return true;
   } catch (e) {
     job.record(e.code === 'CANCELED' ? 'cancel' : 'fail');
+    telemetry?.metric('use', e.code === 'CANCELED' ? 'images.res.cancel' : 'images.res.fail');
     reportPartial('이미지를 저장하지 못했습니다', e, written);
     return false;
   } finally {
@@ -831,7 +910,8 @@ export async function printRun(tab, o, btn) {
   const dpi = Math.round(Math.min(450, Math.max(96, o.dpi * mult)));
   const total = pages.length;
   const measure = telemetry?.begin('print');
-  let job = null, done = 0, canceled = false, reduced = false;
+  const printStart = performance.now();
+  let job = null, done = 0, canceled = false, reduced = false, inUi = false;
   const prog = progressToast('인쇄 준비 중…', () => { canceled = true; if (job) job.cancel(); }, `인쇄 준비 중… 0/${total}페이지`);
   if (btn) btn.disabled = true;
   native().progress(0);
@@ -889,6 +969,7 @@ export async function printRun(tab, o, btn) {
       afterResolve();
     };
     window.addEventListener('afterprint', onAfter, { once: true });
+    inUi = true;
     let r;
     if (native().printUi) {
       const first = sheets[0] ? [sheets[0].w, sheets[0].h] : null;
@@ -904,11 +985,19 @@ export async function printRun(tab, o, btn) {
       cleanupPrint();
     }
     const wasCanceled = r.canceled || /cancel/i.test(r.message || '');
-    measure?.(r.ok ? 'done' : wasCanceled ? 'cancel' : 'fail', tab.fileSize, total);
+    telemetry?.metric('use', 'print.layout.' + (lay.layout === 'nup' ? 'nup' : lay.layout === 'tile' ? 'tile' : 'single'));
+    if (reduced) telemetry?.metric('use', 'print.dpi_down');
+    if (r.ok) {
+      telemetry?.metric('use', 'print.ui_closed');
+      telemetry?.ms('print', performance.now() - printStart);
+    } else {
+      measure?.(wasCanceled ? 'cancel' : 'fail', tab.fileSize, total);
+    }
     if (!r.ok && !wasCanceled && r.message) errorBox('인쇄하지 못했습니다', new Error(r.message));
     return r.ok;
   } catch (e) {
     measure?.(e.code === 'CANCELED' ? 'cancel' : 'fail');
+    if (!inUi && e.code === 'CANCELED') telemetry?.metric('use', 'print.prep.cancel');
     cleanupPrint();
     reportError('인쇄하지 못했습니다', e);
     return false;

@@ -31,6 +31,8 @@ import { PATCH_NOTES, showPatchnotes } from './patchnotes.js';
 const T_MODULES_LOADED = performance.now();
 const native = window.native;
 const SIDE_BY_SIDE_LABEL = '나란히 보기';
+// 창 폭이 이보다 좁으면 오른쪽 도구 줄을 아이콘만 보이게 (900px 창에서 문서 폭이 350px까지 줄었음)
+const RAIL_NARROW = 1100;
 const SIDE_BY_SIDE_NEEDS_PDFS = 'PDF를 두 개 이상 열어야 합니다';
 const THEME_OPTIONS = [
   { value: 'light', label: '밝게' },
@@ -52,6 +54,7 @@ class App {
     this.residentHidden = !!window.__ONPDF_BOOT?.hidden;
     this.residentEpoch = 0;
     this.openingPaths = 0;
+    this.previewTheme = null;
   }
 
   async start() {
@@ -76,12 +79,36 @@ class App {
     this.applyTheme();
     this.recents = (init.state.recents || []).filter(r => r && r.path);
     this.persistSettings = debounce(() => native.setState('settings', this.settings), 300);
-    this.issueReportEnabled = isIssueReportEnabled(init.reportIssueTest);
+    // 처음 설치한 사람에게는 「달라진 점」을 띄우지 않는다.
+    // 설치 화면·팔공Finder가 먼저 넣을 수 있는 값(구성 요소·빠른 시작·화면 색)은 사용 흔적으로 치지 않음.
+    // 사용 통계 번호(telemetryId)는 바로 아래에서 생기거나(팔공PDF) 팔공Finder가 먼저 만들 수 있어 역시 치지 않음.
+    const FIRST_RUN_KEYS = ['pdfEnabled', 'automation', 'finderEnabled', 'quickStart', 'theme', 'telemetryId', 'autoScan'];
+    if (this.version && !this.recents.length && !this.settings.patchnotesVersion &&
+        Object.keys(this.settings).every(k => FIRST_RUN_KEYS.includes(k))) {
+      this.saveSetting('patchnotesVersion', this.version);
+    }
+    this.netStatus = { update: 'unknown', report: 'unknown' };
+    this.reportIssueTest = init.reportIssueTest === true;
+    this.issueReportEnabled = this.canReportIssue();
     this.telemetry = initTelemetry({
       settings: this.settings, version: this.version, test: init.test !== false,
       issueEnabled: this.issueReportEnabled, issueTest: init.reportIssueTest === true,
       saveSetting: (key, value) => this.saveSetting(key, value, true),
-      storage: window.localStorage, environment: () => native.telemetryEnvironment?.() || { windows: init.windowsVersion },
+      storage: window.localStorage,
+      drainNative: () => native.drainNativeTelemetry?.(),
+      finderStats: () => native.finderTelemetryStats?.(),
+      environment: async () => {
+        const base = await (native.telemetryEnvironment?.() || Promise.resolve({ windows: init.windowsVersion }));
+        const def = native.defaultInfo ? await native.defaultInfo().catch(() => null) : null;
+        return {
+          ...base,
+          theme: this.settings.theme || 'system',
+          defaultPdf: typeof def?.isDefault === 'boolean' ? def.isDefault : undefined,
+          resident: this.settings.quickStart !== false,
+          tz: new Date().getTimezoneOffset() === -540 ? 'kst' : 'other',
+          net: this.netStatus
+        };
+      },
       literals: () => [...(init.redact || []), ...this.tabs.flatMap(tab => [
         tab.path, tab.hwpSource, tab.kind === 'doc' ? tab.name : null,
         ...Array.from(tab.sources?.values() || [], source => source.path),
@@ -94,6 +121,16 @@ class App {
       this.persistSettings();
     }
     this.persistRecents = debounce(() => native.setState('recents', this.recents), 500);
+    // 창이 좁으면(RAIL_NARROW 아래) 오른쪽 도구 줄을 아이콘만 보이게 접는다. 넓어지면 저장한 설정대로.
+    this.railNarrow = window.innerWidth < RAIL_NARROW;
+    this.railNarrowOpen = false;
+    window.addEventListener('resize', () => {
+      const narrow = window.innerWidth < RAIL_NARROW;
+      if (narrow === this.railNarrow) return;
+      this.railNarrow = narrow;
+      this.railNarrowOpen = false;
+      for (const tab of this.tabs) tab.panel?.paintRail();
+    });
     initFocusRing();
     this.build();
     t.buildEnd = performance.now();
@@ -115,7 +152,11 @@ class App {
       if (shown) return;
       shown = true;
       const showP = native.showWindow ? native.showWindow() : Promise.resolve();
-      this.telemetry.start(performance.now() + (init.rustMs || 0) - (t.nativeReadyStart + t.nativeReadyEnd) / 2);
+      this.telemetry.start(performance.now() + (init.rustMs || 0) - (t.nativeReadyStart + t.nativeReadyEnd) / 2, {
+        kind: init.afterInstall ? 'install' : 'cold',
+        previousVersion: init.previousVersion || null
+      });
+      this.telemetry.focus(document.hasFocus?.() ?? true);
       Promise.resolve(showP).then(() => this.queuePatchnotes(), () => {});
       let fontsP = Promise.resolve();
       t.fontsLoadStart = performance.now();
@@ -127,7 +168,7 @@ class App {
       const spareReadyP = new Promise(resolve => {
         runIdle(() => {
           if (!this.residentHidden && !this.spare && !this.tabs.length) {
-            this.spare = new Engine();
+            this.spare = new Engine('spare');
             t.spareCreated = performance.now();
             this.spare.ready.then(() => { t.spareReady = performance.now(); resolve(); }, resolve);
           } else {
@@ -268,7 +309,7 @@ class App {
     this.addBtn = h('button', { type: 'button', class: 'tab-add', title: 'PDF 열기 (Ctrl+O / Alt+O)', 'aria-label': 'PDF 열기', onclick: () => this.openDialog() }, icon('add', 16));
     this.brand = h('button', { type: 'button', class: 'brand', title: '전체 메뉴', 'aria-label': '전체 메뉴',
       'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => this.toggleMainMenu() },
-      h('img', { class: 'brand-mark', src: 'assets/brand-mark.png', width: 20, height: 20, alt: '' }), h('span', { class: 'brand-name' }, '팔공PDF'));
+      h('img', { class: 'brand-mark', src: 'assets/brand-mark.png', width: 21, height: 21, alt: '' }), h('span', { class: 'brand-name' }, '팔공', h('em', null, 'PDF')));
     this.strip = h('div', { class: 'strip' },
       this.brand,
       this.homeTab, this.tabsEl, this.addBtn, h('div', { class: 'strip-drag' }), this.captionButtons());
@@ -311,16 +352,16 @@ class App {
     const canCompare = !!doc && this.sideBySideChoices(doc).length > 0;
     return [
       { label: '파일', submenu: [
-        item('열기…', 'Ctrl+O', () => this.openDialog(), false, 'folderOpen'),
+        item('열기…', 'Ctrl+O', () => { this.telemetry.via('open', 'menu'); this.openDialog(); }, false, 'folderOpen'),
         { label: '최근 문서', submenu: this.recents.length
           ? this.recents.slice(0, 10).map(r => ({ label: r.name || baseName(r.path), title: r.path,
-            paletteId: `recent:${r.path.toLowerCase()}`, paletteIcon: 'pdf', onClick: () => this.openPath(r.path) }))
+            paletteId: `recent:${r.path.toLowerCase()}`, paletteIcon: 'pdf', onClick: () => { this.telemetry.via('open', 'menu'); this.openPath(r.path); } }))
           : [{ label: '최근 문서 없음', disabled: true }] },
         '-',
-        item('저장', 'Ctrl+S / Alt+S', () => doc.saveCurrent(), !doc || !!doc.job, 'save'),
-        item('다른 이름으로 저장…', 'Alt+V', () => doc.saveAs(), !doc || !!doc.job, 'save'),
+        item('저장', 'Ctrl+S / Alt+S', () => { this.telemetry.via('save', 'menu'); doc.saveCurrent(); }, !doc || !!doc.job, 'save'),
+        item('다른 이름으로 저장…', 'Alt+V', () => { this.telemetry.via('save', 'menu'); doc.saveAs(); }, !doc || !!doc.job, 'save'),
         '-',
-        item('인쇄…', 'Ctrl+P', () => doc.printDirect(), !doc, 'print'),
+        item('인쇄…', 'Ctrl+P', () => { this.telemetry.via('print', 'menu'); doc.printDirect(); }, !doc, 'print'),
         item('문서 정보', '', () => doc.showInfo(), !doc, 'info'),
         '-',
         item('닫기', 'Ctrl+W', () => this.closeTab(tab), !tab, 'dismiss'),
@@ -362,10 +403,10 @@ class App {
         item('메모', 'N', () => doc.noteButton(), !doc, 'note'),
         '-',
         { label: 'PDF 도구', submenu: [
-          item(merge.title, '', () => this.newTool(merge.id), false, merge.icon),
+          item(merge.title, '', () => this.newTool(merge.id, 'menu'), false, merge.icon),
           '-',
           ...TOOLS.filter(t => t === '-' || t.id !== 'textedit').map(t => t === '-' ? t :
-            item(t.title, '', () => doc.panel.show(t.id), !doc, t.icon))
+            item(t.title, '', () => { this.telemetry.via(t.id, 'menu'); doc.panel.show(t.id); }, !doc, t.icon))
         ] },
         '-',
         item('설정', '', () => this.showSettings(), false, 'settings')
@@ -373,7 +414,7 @@ class App {
       { label: '도움말', submenu: [
         item('기능 검색', '', () => this.openSearch(), false, 'search'),
         item('단축키', 'F1', () => this.showHelp(), false, 'keyboard'),
-        ...(this.issueReportEnabled ? [item('문제 알리기…', '', () => {
+        ...(this.canReportIssue() ? [item('문제 알리기…', '', () => {
           this.issueReport ??= openIssueReport(this.telemetry).finally(() => { this.issueReport = null; });
         })] : []),
         item('팔공PDF 정보', '', () => alertBox('팔공PDF 정보', `팔공PDF ${this.version}`), false, 'info')
@@ -409,14 +450,17 @@ class App {
       this.setSideRatio(next);
     });
     const openFiles = async files => { await this.closingWindow; return this.openPaths(files); };
+    const openAt = async req => { await this.closingWindow; return this.openAt(req); };
     const runVerb = async v => { await this.closingWindow; return this.runVerb(v); };
     let listenersReady;
     if (native.bindResident) {
       listenersReady = native.bindResident({
         'app:open-files': openFiles,
+        'app:open-at': openAt,
         'app:verb': runVerb,
         'app:close-request': request => this.closeWindow({ applyUpdate: request !== 'quit' }),
         'app:update-status': info => this.showUpdateStatus(info),
+        'app:net-status': status => this.applyNetStatus(status),
         'app:resident-hide': event => 'close' in event ? this.closeWindow({ activation: event.close }) : this.reduceResident(event),
         'app:resident-open': hasFiles => {
           this.residentHidden = false;
@@ -428,21 +472,37 @@ class App {
       });
     } else {
       native.onOpenFiles(openFiles);
+      native.onOpenAt?.(openAt);
       native.onVerb(runVerb);
       native.onCloseRequest(() => this.closeWindow());
     }
     if (native.checkUpdate) {
-      listenersReady.then(() => native.updateInfo()).then(info => this.showUpdateStatus(info)).catch(console.error);
+      listenersReady.then(() => Promise.all([
+        native.updateInfo().then(info => this.showUpdateStatus(info)),
+        native.netStatus?.().then(status => this.applyNetStatus(status))
+      ])).catch(console.error);
     } else {
       native.onUpdateReady(() => toast('새 버전이 준비되었습니다 · 다시 시작하면 적용됩니다', {
         kind: 'plain', timeout: 0,
-        actions: [{ label: '다시 시작', onClick: () => this.closeWindow({ onClose: native.installUpdate }), keep: true }]
+        actions: [{ label: '다시 시작', onClick: () => { this.telemetry.metric('use', 'update.install.restart'); this.closeWindow({ onClose: native.installUpdate }); }, keep: true }]
       }));
     }
     native.onWinFocus(f => {
       document.body.classList.toggle('blurred', !f);
-      if (f) this.telemetry.currentDay();
+      this.telemetry.focus(f);
     });
+    native.onComponentsChanged?.(comp => {
+      if (!comp) return;
+      this.settings.pdfEnabled = comp.pdfEnabled !== false;
+      this.settings.automation = comp.automation !== false;
+      this.settings.finderEnabled = comp.finderEnabled !== false;
+      if (this.finderBtn) this.finderBtn.hidden = !this.settings.finderEnabled;
+      this.renderHome();
+      this.refreshComponentsUi?.(comp);
+    });
+    if (native.netProbe) {
+      window.addEventListener('online', () => { native.netProbe().catch(() => {}); });
+    }
     native.onFullScreen(on => {
       document.body.classList.toggle('fullscreen', on);
       if (on) toast('전체 화면입니다 · F11 또는 Esc로 돌아갑니다', { kind: 'plain', timeout: 2600 });
@@ -488,9 +548,10 @@ class App {
     const a = this.active;
     if (a && a.kind === 'tool' && paths.some(p => a.accepts(p))) return a.addFiles(paths);
     const docs = paths.filter(p => isPdfPath(p) || isHwpPath(p)), imgs = paths.filter(isImagePath);
+    if (docs.length) this.telemetry.via('open', 'drop');
     this.openPaths(docs);
     if (!docs.length && imgs.length) {
-      const t = this.newTool('img2pdf');
+      const t = this.newTool('img2pdf', 'drop');
       t.addFiles(imgs);
     } else if (!docs.length) {
       alertBox('열 수 없는 파일입니다', 'PDF · 이미지 · 한글(HWP·HWPX) 파일을 놓아 주세요.');
@@ -501,8 +562,8 @@ class App {
   runVerb(v) {
     if (v?.verb === 'to-pdf') return v.failed ? toastError(v.message) : toast(v.message);
     if (!v || !v.files || !v.files.length) return;
-    if (v.verb === 'merge') { const t = this.newTool('merge'); t.addFiles(v.files); }
-    else if (v.verb === 'compress') for (const f of v.files) this.newTool('compress').addFiles([f]);
+    if (v.verb === 'merge') { const t = this.newTool('merge', 'verb'); t.addFiles(v.files); }
+    else if (v.verb === 'compress') for (const f of v.files) this.newTool('compress', 'verb').addFiles([f]);
   }
 
   saveSetting(key, value, immediate = false) {
@@ -514,7 +575,7 @@ class App {
   }
 
   applyTheme() {
-    const choice = this.settings.theme;
+    const choice = this.previewTheme ?? this.settings.theme;
     const theme = choice === 'dark' || (choice === 'system' && this.systemDark) ? 'dark' : 'light';
     const root = document.documentElement;
     if (root.dataset.theme === theme) return;
@@ -528,7 +589,8 @@ class App {
   }
 
   rememberView(tab) {
-    this.saveSetting('cont', !!tab.view.cont);
+    // 스캔 문서 정리 중에는 잠시 바꾼 보기 대신 원래 보기를 기억한다
+    this.saveSetting('cont', !!(tab.viewer?.arcSaved || tab.view).cont);
   }
 
   // 최근 문서에 마지막으로 보던 쪽을 기억한다.
@@ -817,6 +879,19 @@ class App {
     return native.caption ? native.caption.close() : this.closeWindow();
   }
 
+  canReportIssue() {
+    return isIssueReportEnabled(this.reportIssueTest, this.netStatus?.report || 'unknown');
+  }
+
+  applyNetStatus(status) {
+    if (!status) return;
+    this.netStatus = { update: status.update || 'unknown', report: status.report || 'unknown' };
+    this.issueReportEnabled = this.canReportIssue();
+    this.telemetry?.setIssueEnabled?.(this.issueReportEnabled);
+    this.telemetry?.setNetStatus?.(this.netStatus);
+    this.renderUpdateStatus?.(this.updateInfo);
+  }
+
   showUpdateStatus(info) {
     this.updateInfo = info;
     this.renderUpdateStatus?.(info);
@@ -865,10 +940,13 @@ class App {
   async installPendingUpdate() {
     if (!native.checkUpdate) return false;
     try {
-      return await native.installUpdate();
+      const ok = await native.installUpdate();
+      if (ok) this.telemetry?.metric('use', 'update.install.close');
+      return ok;
     } catch (e) {
-      toastError('확인하지 못했어요');
-      return true;
+      // 업데이트를 못 해도 창은 닫히게 한다(다음에 다시 받음)
+      toastError('업데이트를 설치하지 못했습니다. 다음에 다시 시도합니다.');
+      return false;
     }
   }
 
@@ -894,6 +972,7 @@ class App {
       }
       this.residentHidden = true;
       clearTimeout(this._warmT);
+      await Promise.race([this.telemetry.flush({ incremental: true, final: true }), new Promise(r => setTimeout(r, 1500))]);
       try {
         if (!(await native.hideWindow(activation))) { this.residentHidden = false; }
       } catch (e) {
@@ -908,6 +987,7 @@ class App {
       }
     }
     if (applyUpdate && await this.installPendingUpdate()) return;
+    await Promise.race([this.telemetry.flush({ incremental: true, final: true }), new Promise(r => setTimeout(r, 1500))]);
     await onClose();
   }
 
@@ -940,6 +1020,10 @@ class App {
     const last = this.recents[0];
     const paths = await native.openDialog({ title: 'PDF 열기', multi: true, defaultPath: last ? dirName(last.path) : undefined,
       filters: [{ name: '모든 지원 파일', extensions: ['pdf', ...HWP_EXTS] }, { name: 'PDF 문서', extensions: ['pdf'] }, HWP_FILTER] });
+    if (!paths?.length) {
+      this.telemetry?.metric('use', 'open.tab.cancel');
+      return paths;
+    }
     return this.openPaths(paths);
   }
 
@@ -989,19 +1073,48 @@ class App {
     return this.openPath(result.pdfPath, { ...o, hwpSource: path }, at);
   }
 
+  openAt(req) {
+    if (!req?.path) return null;
+    const o = {};
+    if (typeof req.page === 'number' && Number.isFinite(req.page)) o.page = Math.max(0, Math.trunc(req.page) - 1);
+    if (typeof req.find === 'string' && req.find.trim()) o.find = req.find;
+    if (o.page == null && o.find == null) return null;
+    return this.openPath(req.path, o);
+  }
+
   applyOpen(tab, o) {
     if (!o) return;
-    if (o.page != null) tab.setCur(o.page);
+    if (o.page != null) {
+      if (!o.grid && o.mode !== 'grid' && tab.mode !== 'doc') tab.setMode('doc');
+      tab.setCur(o.page);
+    }
     if (o.grid) tab.setGridMode(o.grid);
     else if (o.mode === 'grid') tab.setMode('grid');
     else if (o.tool) tab.panel.show(o.tool);
     if (o.drawTool) tab.setTool(o.drawTool);
+    if (o.find) {
+      const wasOpen = tab.finder.isOpen;
+      const sameQuery = tab.finder.input.value === o.find;
+      tab.finder.open('doc', o.find);
+      if (sameQuery) {
+        if (tab.finder.done && tab.finder.query === o.find) {
+          const list = tab.finder.results();
+          if (list.length) {
+            const at = list.findIndex(r => r.pi >= tab.cur);
+            tab.finder.go(at >= 0 ? at : 0, true, list);
+          }
+        } else if (wasOpen) {
+          tab.finder.restart();
+        }
+      }
+    }
   }
 
   async openPath(path, o, at) {
     if (isHwpPath(path)) return this.openHwp(path, o, at);
     const same = this.tabs.find(t => t.kind === 'doc' && t.path.toLowerCase() === path.toLowerCase());
     if (same) {
+      this.telemetry?.metric('use', 'open.tab.reuse');
       this.activate(same);
       if (same.loading) {
         if (o) same.pendingOpen = o;
@@ -1009,11 +1122,18 @@ class App {
       return same;
     }
     if (!isPdfPath(path)) {
+      this.telemetry?.metric('use', 'open.tab.reject');
       alertBox('열 수 없는 파일입니다', `${baseName(path)}\nPDF 파일만 문서로 열 수 있습니다.`);
       return null;
     }
+    this.telemetry?.metric('use', 'open.tab.new');
     const measure = telemetry?.begin('open');
     const tab = new DocTab(this, path);
+    tab._openStarted = performance.now();
+    if (!this._firstDocTracked) {
+      this._firstDocTracked = true;
+      tab._firstDocPaint = true;
+    }
     if (o?.hwpSource) {
       tab.hwpSource = o.hwpSource;
       tab.name = stripExt(baseName(tab.hwpSource)) + '.pdf';
@@ -1032,13 +1152,15 @@ class App {
       if ((!o || o.page == null) && prev && prev.page > 0 && this.settings.resumePage !== false && prev.page < tab.model.pages.length) tab.setCur(prev.page);
       if (!tab.hwpSource) this.addRecent(path, tab.model.pages.length, tab.fileSize, tab.cur);
       this.applyOpen(tab, o);
-      if (!tab.hwpSource && !tab.gwannae) {
+      if (!tab.hwpSource && !tab.gwannae && this.settings.automation !== false) {
         this.detectGwannaeReport(tab).catch(() => {});
       }
       measure?.('done', tab.fileSize, tab.model.pages.length);
+      this.telemetry?.docOpened();
       return tab;
     } catch (e) {
       measure?.(e.code === 'CANCELED' ? 'cancel' : 'fail');
+      this.telemetry?.errCode(e.code);
       const i = this.tabs.indexOf(tab);
       if (i >= 0) {
         this.tabs.splice(i, 1);
@@ -1090,10 +1212,11 @@ class App {
     }
   }
 
-  newTool(id) {
+  newTool(id, via = 'quick') {
     const tool = QUICK.find(q => q.id === id);
     if (tool?.disabled || tool?.preparing) return;
     telemetry?.action(id);
+    telemetry?.via(id, via);
     if (id === 'gwannae') return this.openGwannae();
     if (id === 'nameplate') return this.openNameplate();
     const tab = new QuickTab(this, id);
@@ -1234,13 +1357,14 @@ class App {
       ...(q.preparing
         ? { role: 'button', 'aria-disabled': 'true' }
         : { type: 'button', title: q.disabled ? null : q.desc, disabled: !!q.disabled }),
-      onclick: q.preparing ? tripleClick(() => this.openGwanoe()) : q.disabled ? null : () => this.newTool(q.id)
+      onclick: q.preparing ? tripleClick(() => this.openGwanoe()) : q.disabled ? null : () => this.newTool(q.id, 'quick')
     },
     h('span', { class: `qc-ic q-tone-${q.group}` }, icon(q.icon, 22)), h('span', { class: 'qc-t' }, q.title),
     q.desc ? h('span', { class: 'qc-d' }, q.desc) : null);
     // 소제목을 따로 다는 묶음(업무자동화)은 맨 끝에 따로 모은다.
     const tools = h('div', { class: 'qgrid' }, QUICK.filter(q => !QUICK_GROUP_TITLES[q.group]).map(card));
-    const extra = Object.entries(QUICK_GROUP_TITLES).map(([g, title]) => {
+    // 팔공 업무도구: 설치 때 「업무자동화 도구」를 끄면 홈의 업무자동화 묶음을 숨긴다(settings.automation === false)
+    const extra = Object.entries(QUICK_GROUP_TITLES).filter(([g]) => g !== 'auto' || this.settings.automation !== false).map(([g, title]) => {
       const grid = h('div', { class: 'qgrid' }, QUICK.filter(q => q.group === g).map(card));
       arrowNav(grid, '.qcard:not([aria-disabled="true"])', false);
       return h('section', null, h('h2', null, title), grid);
@@ -1249,6 +1373,11 @@ class App {
     this.recentBox = h('div', { class: 'recents' });
     this.recentSearch = h('input', { class: 'inp inp-sm recent-search', type: 'search', placeholder: '최근 문서 찾기', spellcheck: false, 'aria-label': '최근 문서 찾기' });
     this.recentSearch.addEventListener('input', () => { this.query = this.recentSearch.value.trim().toLowerCase(); this.renderRecents(); });
+    // 팔공Finder가 켜져 있으면 PC 전체 문서에서 찾는 단추(최근 문서 찾기에 쓴 말을 그대로 넘김)
+    this.finderBtn = button('팔공Finder로 찾기', { kind: 'sec-btn', icon: 'search', iconSize: 14, title: 'PC에 있는 문서를 내용까지 찾습니다',
+      onClick: () => native.openFinder?.(this.recentSearch.value.trim()).catch(() => {}) });
+    this.finderBtn.hidden = true;
+    native.finderEnabled?.().then(on => { this.finderBtn.hidden = !on; }).catch(() => {});
     this.home.appendChild(h('div', { class: 'home-in' },
       h('div', { class: 'home-hero' },
         h('div', null, h('h1', null, '무엇을 할까요?'), h('p', null, '문서를 열어 보거나, 아래 빠른 도구로 바로 처리하세요. PDF · 이미지 · 한글(HWP·HWPX)을 창에 끌어다 놓아도 됩니다.')),
@@ -1258,7 +1387,7 @@ class App {
           button('설정', { kind: 'big', icon: 'settings', title: '설정', onClick: () => this.showSettings() }))),
       h('section', null, h('h2', null, '빠른 도구'), tools),
       ...extra,
-      h('section', null, h('div', { class: 'sec-head' }, h('h2', null, '최근 문서'), this.recentSearch), this.recentBox)));
+      h('section', null, h('div', { class: 'sec-head' }, h('h2', null, '최근 문서'), h('div', { class: 'sec-tools' }, this.recentSearch, this.finderBtn)), this.recentBox)));
     this.renderRecents();
   }
 
@@ -1323,12 +1452,15 @@ class App {
     const noteOptions = NOTE_COLORS.map(([name, c]) => ({ value: rgbToHex(c), label: name }));
     const initialNoteColor = s.noteColor || noteOptions[0].value;
     const matchedNote = noteOptions.find(o => o.value.toLowerCase() === initialNoteColor.toLowerCase());
+    const initialTheme = THEME_OPTIONS.some(option => option.value === s.theme) ? s.theme : 'light';
     const st = {
+      theme: initialTheme,
       fit: s.fit || 'page',
       cont: !!s.cont,
       two: !!s.two,
       cover: !!s.cover,
       resumePage: s.resumePage !== false,
+      autoScan: s.autoScan !== false,
       rememberDir: s.rememberDir !== false,
       penColor: (s.pen && s.pen.color) || '#e81224',
       penWidth: (s.pen && s.pen.width) || 2,
@@ -1354,6 +1486,19 @@ class App {
 
     let info = { canSet: false, isDefault: false };
     try { info = await native.defaultInfo(); } catch (e) { /* 무시 */ }
+    let compState = {
+      pdfEnabled: s.pdfEnabled !== false,
+      automation: s.automation !== false,
+      finderEnabled: s.finderEnabled !== false,
+      isDefaultPdf: !!info.isDefault,
+      canSetDefault: !!info.canSet,
+      fastIndex: 'off',
+      isDev: !info.canSet
+    };
+    if (native.getComponents) {
+      try { compState = await native.getComponents(); } catch (e) { /* 무시 */ }
+    }
+    let fastIndexBusy = false;
     const resident = !!native.setResident;
     const autoNow = s.quickStart !== false;
     st.quickStart = autoNow;
@@ -1431,11 +1576,166 @@ class App {
       { value: 'auto', label: '자동(권장)' }, { value: 'off', label: '끄기' }
     ], autoNow ? 'auto' : 'off', value => { st.quickStart = value === 'auto'; }) : null;
     quickStart?.setAttribute('aria-label', '빠른 시작');
-    const theme = select(THEME_OPTIONS, THEME_OPTIONS.some(option => option.value === s.theme) ? s.theme : 'light', value => {
-      this.saveSetting('theme', value, true);
+    const theme = select(THEME_OPTIONS, initialTheme, value => {
+      st.theme = value;
+      this.previewTheme = value;
       this.applyTheme();
     });
     theme.setAttribute('aria-label', '화면 색');
+    const compSec = h('section', { class: 'set-sec' });
+    const makeSetSwitch = (checked, disabled, label, onToggle) => {
+      const btn = h('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': checked ? 'true' : 'false',
+        'aria-label': label,
+        class: 'set-sw' + (checked ? ' on' : ''),
+        disabled: !!disabled,
+        onclick: () => { if (!disabled) onToggle(!checked); }
+      });
+      return btn;
+    };
+    const compRow = (label, ctl, desc, { indent = false, dim = false } = {}) => h('div', {
+      class: 'set-row' + (indent ? ' indent' : '') + (dim ? ' dim' : '')
+    },
+    h('div', { class: 'set-info' },
+      h('div', { class: 'set-l' }, label),
+      desc ? h('div', { class: 'set-desc' }, desc) : null),
+    h('div', { class: 'set-ctl' }, ctl));
+    let tabBtnsRef = null;
+    const renderCompSec = () => {
+      clear(compSec);
+      compSec.appendChild(h('h3', { class: 'set-sec-t' }, '구성 요소'));
+      const pdfOn = compState.pdfEnabled !== false;
+      const autoOn = compState.automation !== false;
+      const finderOn = compState.finderEnabled !== false;
+      const fi = compState.fastIndex || 'off';
+      const fiDesc = {
+        on: '켜짐 · 파일 목록을 디스크에서 바로 읽어요',
+        off: '꺼짐 · 관리자 확인 창이 한 번 떠요',
+        blocked: '막힘 · 보안 프로그램이나 정책 때문에 쓸 수 없어요',
+        outdated: '업데이트 필요 · 관리자 확인 창이 한 번 떠요'
+      }[fi] || '꺼짐 · 관리자 확인 창이 한 번 떠요';
+
+      const applyComp = async (key, nextVal) => {
+        if (!native.applyComponent) return;
+        try {
+          compState = await native.applyComponent(key, nextVal);
+          this.settings.pdfEnabled = compState.pdfEnabled !== false;
+          this.settings.automation = compState.automation !== false;
+          this.settings.finderEnabled = compState.finderEnabled !== false;
+          if (tabBtnsRef?.has('gwannae')) tabBtnsRef.get('gwannae').hidden = !this.settings.automation;
+          this.renderHome();
+          renderCompSec();
+        } catch (err) {
+          toastError(err?.message || String(err));
+        }
+      };
+
+      compSec.appendChild(compRow(
+        '팔공PDF',
+        makeSetSwitch(pdfOn, !finderOn, '팔공PDF', async next => {
+          if (!next) {
+            const ok = await confirmBox('구성 요소', '팔공PDF를 끄면 이 창이 닫혀요. 끌까요?', '끄기');
+            if (!ok) return;
+            d.close(null);
+          }
+          await applyComp('pdf', next);
+        }),
+        'PDF 보기·편집·변환' + (!finderOn ? ' (마지막 하나는 끌 수 없어요)' : ''),
+        { dim: !finderOn }
+      ));
+
+      compSec.appendChild(compRow(
+        'ㄴ 업무자동화 도구(beta)',
+        makeSetSwitch(pdfOn && autoOn, !pdfOn, '업무자동화 도구(beta)', next => applyComp('automation', next)),
+        '홈 묶음과 설정 탭 보이기',
+        { indent: true, dim: !pdfOn }
+      ));
+
+      const defDesc = !pdfOn
+        ? '팔공PDF를 켜면 바꿀 수 있어요'
+        : compState.isDefaultPdf
+          ? '팔공PDF가 기본 PDF 뷰어입니다.'
+          : compState.canSetDefault
+            ? '켜면 Windows 기본 앱 설정이 열려요.'
+            : '개발용 실행에서는 기본 앱을 바꿀 수 없어요.';
+      compSec.appendChild(compRow(
+        'ㄴ 팔공PDF를 기본 프로그램으로',
+        makeSetSwitch(
+          pdfOn && !!compState.isDefaultPdf,
+          !pdfOn || !compState.canSetDefault,
+          '팔공PDF를 기본 프로그램으로',
+          next => {
+            if (next || compState.isDefaultPdf) applyComp('defaultPdf', true);
+          }
+        ),
+        defDesc,
+        { indent: true, dim: !pdfOn || !compState.canSetDefault }
+      ));
+
+      compSec.appendChild(compRow(
+        '팔공Finder',
+        makeSetSwitch(finderOn, !pdfOn, '팔공Finder', next => applyComp('finder', next)),
+        'PC의 문서를 내용으로 찾기' + (!pdfOn ? ' (마지막 하나는 끌 수 없어요)' : ''),
+        { dim: !pdfOn }
+      ));
+
+      let fiBtn = null;
+      if (fi === 'off' || fi === 'outdated') {
+        fiBtn = button(fastIndexBusy ? '켜는 중…' : '빠른 색인 켜기', {
+          disabled: fastIndexBusy || !finderOn,
+          onClick: async () => {
+            if (!native.enableFastIndex) return;
+            fastIndexBusy = true;
+            renderCompSec();
+            try {
+              compState = await native.enableFastIndex();
+              if (compState.fastIndex === 'on') toast('빠른 색인을 켰습니다', { kind: 'plain' });
+              else if (compState.fastIndex === 'blocked') toastError('보안 프로그램이나 정책 때문에 빠른 색인을 쓸 수 없어요.');
+            } catch (err) {
+              toastError(err?.message || String(err));
+            } finally {
+              fastIndexBusy = false;
+              renderCompSec();
+            }
+          }
+        });
+      } else if (fi === 'blocked') {
+        fiBtn = button(fastIndexBusy ? '확인 중…' : '다시 시도', {
+          disabled: fastIndexBusy || !finderOn,
+          onClick: async () => {
+            if (!native.retryFastIndex) return;
+            fastIndexBusy = true;
+            renderCompSec();
+            try {
+              compState = await native.retryFastIndex();
+              if (compState.fastIndex === 'on') toast('빠른 색인을 켰습니다', { kind: 'plain' });
+            } catch (err) {
+              toastError(err?.message || String(err));
+            } finally {
+              fastIndexBusy = false;
+              renderCompSec();
+            }
+          }
+        });
+      }
+      compSec.appendChild(compRow(
+        'ㄴ 빠른 색인',
+        h('div', { class: 'form-inline' },
+          h('span', { class: 'set-val' }, fi === 'on' ? '켜짐' : fi === 'blocked' ? '막힘' : fi === 'outdated' ? '업데이트 필요' : '꺼짐'),
+          fiBtn),
+        fiDesc,
+        { indent: true, dim: !finderOn }
+      ));
+    };
+    this.refreshComponentsUi = nextComp => {
+      if (!this.settingsOpen) return;
+      compState = nextComp;
+      renderCompSec();
+    };
+    renderCompSec();
+
     const stats = '익명 사용 통계를 보냅니다(개선에 큰 도움이 됩니다!)';
     const tabGeneral = h('div', { class: 'set-pane' },
       row('화면 색', theme),
@@ -1443,12 +1743,7 @@ class App {
         resident
           ? row('빠른 시작', quickStart, residentStatus)
           : row('빠른 시작', h('span', { class: 'set-val' }, '지원되지 않음'), '이 실행 환경에서는 빠른 시작을 사용할 수 없습니다.')),
-      sec('기본 PDF 앱',
-        row('기본 PDF 뷰어',
-          h('div', { class: 'form-inline' },
-            h('span', { class: 'set-val' }, info.isDefault ? '설정됨' : info.canSet ? '설정되지 않음' : '개발용 실행'),
-            info.canSet && !info.isDefault ? button('기본 PDF 뷰어로 설정…', { onClick: () => { d.close(null); this.setDefaultApp(); } }) : null),
-          info.isDefault ? '팔공PDF가 기본 PDF 뷰어입니다.' : info.canSet ? '기본 PDF 뷰어가 아니면 하루 한 번 알림을 표시합니다.' : '개발용 실행에서는 기본 앱을 바꿀 수 없습니다.')),
+      compSec,
       chkRow(stats, s.telemetryStats !== false, checked => this.telemetry.setStats(checked)).el);
 
     // 2. 보기
@@ -1465,7 +1760,8 @@ class App {
         chkRow('연속 스크롤', st.cont, v => { st.cont = v; }, '페이지 사이를 끊김 없이 이어서 스크롤합니다.').el,
         twoRow.el,
         coverRow.el,
-        chkRow('마지막으로 보던 페이지에서 시작', st.resumePage, v => { st.resumePage = v; }, '최근 문서를 열 때 마지막으로 보던 페이지로 이동합니다.').el));
+        chkRow('마지막으로 보던 페이지에서 시작', st.resumePage, v => { st.resumePage = v; }, '최근 문서를 열 때 마지막으로 보던 페이지로 이동합니다.').el,
+        chkRow('스캔 문서 방향 확인·글자 인식', st.autoScan, v => { st.autoScan = v; }, '스캔한 문서를 열면 돌아간 쪽을 찾아 알려 주고, 30쪽 이하면 열어 보는 동안 자동으로 글자를 인식해 찾기·복사가 되게 합니다.').el));
 
     // 3. 편집 도구
     const shapeSelect = select(SHAPES.map(o => ({ value: o.value, label: o.title })), st.shapeKind, v => { st.shapeKind = v; });
@@ -1500,18 +1796,18 @@ class App {
     const printPaperSelect = select([
       { value: 'a4', label: 'A4' }, { value: 'a3', label: 'A3' }, { value: 'letter', label: 'Letter' }
     ], st.printPaper, v => { st.printPaper = v; });
-    printPaperSelect.setAttribute('aria-label', '소책자·포스터 기본 용지');
+    printPaperSelect.setAttribute('aria-label', '모아 찍기·포스터 기본 용지');
     const printOrientSelect = select([
       { value: 'auto', label: '자동' }, { value: 'portrait', label: '세로' }, { value: 'landscape', label: '가로' }
     ], st.printOrient, v => { st.printOrient = v; });
-    printOrientSelect.setAttribute('aria-label', '소책자·포스터 용지 방향');
+    printOrientSelect.setAttribute('aria-label', '모아 찍기·포스터 용지 방향');
     const tabSave = h('div', { class: 'set-pane' },
       sec('저장',
         chkRow('마지막 저장 폴더 기억', st.rememberDir, v => { st.rememberDir = v; }, '다른 이름으로 저장할 때 마지막에 고른 폴더를 엽니다.').el),
       sec('인쇄',
-        row('기본 인쇄 품질', printDpiSelect, '일반 인쇄와 소책자·포스터 인쇄의 해상도입니다.'),
-        row('소책자·포스터 용지', printPaperSelect, '소책자·포스터 인쇄 패널의 기본 용지 크기입니다.'),
-        row('소책자·포스터 방향', printOrientSelect, '소책자·포스터 인쇄 패널의 기본 용지 방향입니다.')));
+        row('기본 인쇄 품질', printDpiSelect, '일반 인쇄와 모아 찍기·포스터 인쇄의 해상도입니다.'),
+        row('모아 찍기·포스터 용지', printPaperSelect, '모아 찍기·포스터 인쇄 패널의 기본 용지 크기입니다.'),
+        row('모아 찍기·포스터 방향', printOrientSelect, '모아 찍기·포스터 인쇄 패널의 기본 용지 방향입니다.')));
 
     // 5. 업무자동화
     const folderVal = h('span', { class: 'set-val set-path', title: gw.exportFolder || '바탕화면 (기본값)' }, gw.exportFolder || '바탕화면 (기본값)');
@@ -1550,28 +1846,38 @@ class App {
 
     // 6. 정보
     const updateStatus = h('span', { class: 'set-val', role: 'status' });
-    const renderUpdateStatus = info => {
-      updateStatus.textContent = !info.configured ? '자동 업데이트가 꺼진 판이에요' : ({
-        'up-to-date': '최신 버전이에요',
-        downloaded: '새 버전 준비됨 · 다음에 켤 때 적용돼요',
-        error: '확인하지 못했어요'
-      })[info.lastCheck?.status] || '';
-    };
-    this.renderUpdateStatus = renderUpdateStatus;
-    renderUpdateStatus(update);
     const checkUpdate = update.configured && native.checkUpdate ? button('업데이트 확인', {
       onClick: async () => {
         checkUpdate.disabled = true;
+        updateStatus.classList.remove('set-val-muted');
         updateStatus.textContent = '확인 중…';
         try {
-          this.showUpdateStatus(await native.checkUpdate());
+          const nextInfo = await native.checkUpdate();
+          if (native.netStatus) this.applyNetStatus(await native.netStatus());
+          this.showUpdateStatus(nextInfo);
         } catch (e) {
-          updateStatus.textContent = '확인하지 못했어요';
+          this.applyNetStatus({ ...this.netStatus, update: 'no' });
         } finally {
           checkUpdate.disabled = false;
         }
       }
     }) : null;
+    const renderUpdateStatus = info => {
+      const configured = !!info?.configured;
+      const offline = configured && (this.netStatus?.update === 'no' || (info?.lastCheck?.status === 'error' && this.netStatus?.update !== 'ok'));
+      updateStatus.classList.toggle('set-val-muted', offline);
+      if (checkUpdate) checkUpdate.hidden = !configured || offline;
+      if (offline) {
+        updateStatus.textContent = '인터넷에 연결되지 않아 업데이트를 확인하지 않아요';
+        return;
+      }
+      updateStatus.textContent = !configured ? '자동 업데이트가 꺼진 판이에요' : ({
+        'up-to-date': '최신 버전이에요',
+        downloaded: '새 버전 준비됨 · 다음에 켤 때 적용돼요'
+      })[info.lastCheck?.status] || '';
+    };
+    this.renderUpdateStatus = renderUpdateStatus;
+    renderUpdateStatus(update);
     const sourceBtn = button('소스 코드', { onClick: async () => {
       const { app } = await this.loadLicenses().catch(() => ({ app: {} }));
       if (app.source) native.openExternal?.(app.source);
@@ -1594,11 +1900,12 @@ class App {
       { id: 'save', label: '저장·인쇄', icon: 'save', pane: tabSave },
       { id: 'gwannae', label: '업무자동화', icon: 'automation', pane: tabGwannae },
       { id: 'info', label: '정보', icon: 'info', pane: tabInfo }
-    ];
+    ].filter(t => t.id !== 'gwannae' || this.settings.automation !== false);
     let activeId = TABS.some(t => t.id === focus) ? focus : 'general';
     const nav = h('div', { class: 'settings-nav', role: 'tablist', 'aria-label': '설정 분류', 'aria-orientation': 'vertical' });
     const stage = h('div', { class: 'settings-stage', role: 'tabpanel' });
     const tabBtns = new Map();
+    tabBtnsRef = tabBtns;
     const selectTab = (id, moveFocus = false) => {
       activeId = id;
       for (const tab of TABS) {
@@ -1642,9 +1949,16 @@ class App {
       buttons: [{ label: '저장', value: 'ok', kind: 'primary' }, { label: '취소', value: null }]
     });
     const v = await d.result;
+    this.previewTheme = null;
     this.renderUpdateStatus = null;
+    this.refreshComponentsUi = null;
     this.settingsOpen = false;
-    if (v !== 'ok') return;
+    if (v !== 'ok') {
+      this.applyTheme();
+      return;
+    }
+    if (st.theme !== initialTheme) this.saveSetting('theme', st.theme, true);
+    this.applyTheme();
     const { names, nameRules, dailyCap, generalCap, regularCap, regularThreshold, exportFolder } = gw;
     const nextGw = { ...(s.gwannae || {}), names, nameRules, dailyCap, generalCap, regularCap, regularThreshold, ...(gwForget ? { people: {} } : {}) };
     if (exportFolder) nextGw.exportFolder = exportFolder;
@@ -1654,8 +1968,13 @@ class App {
     this.saveSetting('cont', st.cont);
     this.saveSetting('two', st.two);
     this.saveSetting('cover', st.cover);
+    const prevResume = s.resumePage !== false;
+    const prevRemember = s.rememberDir !== false;
     this.saveSetting('resumePage', st.resumePage);
+    this.saveSetting('autoScan', st.autoScan);
     this.saveSetting('rememberDir', st.rememberDir);
+    if (st.resumePage !== prevResume) this.telemetry.metric('use', 'setting.restorePage.' + (st.resumePage ? 'on' : 'off'));
+    if (st.rememberDir !== prevRemember) this.telemetry.metric('use', 'setting.rememberDir.' + (st.rememberDir ? 'on' : 'off'));
     this.saveSetting('pen', Object.assign({}, s.pen, { color: st.penColor, width: st.penWidth }));
     this.saveSetting('hl', Object.assign({}, s.hl, { color: st.hlColor, width: st.hlWidth }));
     const shapeColor = (st.shapeKind === 'line' || st.shapeKind === 'arrow') && !st.shapeColor ? '#e81224' : st.shapeColor;
@@ -1672,6 +1991,7 @@ class App {
       try {
         await native.setResident(st.quickStart);
         this.saveSetting('quickStart', st.quickStart);
+        this.telemetry.metric('use', 'setting.quickStart.' + (st.quickStart ? 'on' : 'off'));
       } catch (e) {
         toastError('Windows 시작 설정 · ' + e.message);
       }
@@ -1764,6 +2084,7 @@ class App {
           h('div', null,
             sec('파일과 탭', [['Ctrl+O / Alt+O', 'PDF 열기'], ['Ctrl+S / Alt+S', '저장 (처음은 다른 이름으로, 이후 같은 파일에 저장)'], ['Alt+V', '다른 이름으로 저장'], ['Ctrl+Shift+S', '기존 파일에 저장'], ['Ctrl+P / Alt+P', '인쇄'], ['Ctrl+W / Ctrl+F4', '탭 닫기'], ['Alt+X', '끝내기'], ['Ctrl+Shift+T', '닫은 탭 다시 열기'], ['Alt+`', '홈'], ['Alt+1 / Alt+9', '1~9번째 탭으로 이동'], ['Ctrl+Tab', '다음 탭'], ['F11', '전체 화면'], ['F1', '사용 안내']]),
             sec('편집', [['Ctrl+Z', '실행 취소'], ['Ctrl+Y', '다시 실행'], ['Ctrl+R', '시계 방향으로 회전'], ['Ctrl+Shift+R', '반시계 방향으로 회전'], ['Delete', '선택한 페이지 삭제 / 주석 지우기'], ['Ctrl+A', '글자 모두 선택 / 페이지 모두 선택'], ['Ctrl+C', '선택한 글자·사진 복사']]),
+            sec('썸네일', [['방향키', '앞뒤 페이지 고르기'], ['Shift+방향키', '여러 페이지 고르기'], ['Home / End', '첫 / 마지막 페이지'], ['PageUp / PageDown', '한 화면씩'], ['Ctrl+방향키', '고른 페이지 옮기기']]),
             sec('선택한 주석', [['Ctrl+C', '복사'], ['Ctrl+V', '붙여넣기'], ['Ctrl+D', '복제'], ['방향키', '1pt 이동'], ['Shift+방향키', '10pt 이동']])),
           h('div', null,
             sec('도구', [['V', '선택'], ['H', '손'], ['Space', '누르는 동안 손 도구'], ['P', '펜'], ['I', '형광펜'], ['M', '마스킹펜'], ['E', '지우개'], ['U', '도형'], ['Ctrl+T', '텍스트 편집'], ['N', '메모'], ['] / + / =', '굵게'], ['[ / −', '가늘게'], ['Esc', '도구 끝내기 · 선택 해제']]),

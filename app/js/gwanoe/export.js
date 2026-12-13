@@ -6,6 +6,7 @@ import { askPdfExportMode } from '../gwannae/export.js';
 import { TITLE } from './layout.js';
 import { dayKey } from './rules.js';
 import { buildTravelForm } from './travelform.js';
+import { telemetry } from '../telemetry.js';
 
 const labels = { full: 'PDF 내보내기', cust: 'e호조용 CustForm 내보내기', travel: 'e호조용 TravelForm 내보내기' };
 
@@ -23,6 +24,7 @@ export async function exportTravel(doc, kind) {
   let path;
   doc.exporting = true;
   tab.emit('gwanoe');
+  const measure = telemetry?.begin('gwanoe');
   try {
     tab.viewer.an.commitEdit();
     const model = tab.model, sheet = doc.sheet;
@@ -66,11 +68,16 @@ export async function exportTravel(doc, kind) {
     rememberSaveDir(app, dirName(path));
     if (pdf) doc.lastExportedModel = model;
     toast('저장했습니다', { title: path, actions: [{ label: '폴더 열기', onClick: () => native.reveal(path) }] });
+    measure?.('done', undefined, pdf ? model.pages.length : undefined);
+    tab.panel?.markApplied('gwanoe');
+    telemetry?.metric('use', 'gwanoe.out.' + (kind === 'full' ? 'pdf' : kind === 'cust' ? 'upload' : 'travel'));
     return true;
   } catch (error) {
+    measure?.(error.code === 'CANCELED' ? 'cancel' : 'fail');
     if (!doc.closed && error.code !== 'CANCELED') await explainError('내보내지 못했습니다', error, { literals: path ? [path, baseName(path)] : [] });
     return false;
   } finally {
+    measure?.('cancel');
     doc.exporting = false;
     doc.exportJob = null;
     tab.emit('gwanoe');

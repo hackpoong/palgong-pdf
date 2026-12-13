@@ -4,10 +4,15 @@ import {
   openDialog, dragTrack, clamp, extOf, stripExt, toastError
 } from './ui.js';
 import { strokeMidpoint } from './engine/shared.js';
+import { telemetry } from './telemetry.js';
 
 export const STAMP_EXTS = ['png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp'];
 const MAX_SIDE = 2000;
 const PREVIEW_SIDE = 720;
+// 돌리기 띠 위의 마우스 모양(둥근 화살표)
+const ROTATE_CURSOR = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12a7 7 0 1 1-2.05-4.95M19 4v4h-4" stroke="#fff" stroke-width="4"/><path d="M19 12a7 7 0 1 1-2.05-4.95M19 4v4h-4" stroke="#111" stroke-width="1.8"/></g></svg>')}") 12 12, alias`;
+// 각도를 -180~180, 소수 한 자리로
+const normAngle = a => { const t = ((a % 360) + 540) % 360 - 180; return Math.round((t === -180 ? 180 : t) * 10) / 10; };
 const MAX_DISTANCE = 255 * Math.sqrt(3);
 
 export function pngURL(bytes) {
@@ -174,7 +179,13 @@ export function editStamp(app, blob, fileName) {
     pick.focus();
   });
   const actions = h('div', { class: 'stamp-actions' }, undo, redo, reset, remove);
-  const stage = h('div', { class: 'stamp-stage', tabIndex: -1 }, sizer, empty, view, toleranceLabel, cursor, actions);
+  // 그림을 둘러싼 눈금 고리: 5° 눈금, 0·90·180·-90 숫자, 손잡이. 고리를 끌면 돌아간다
+  const grid = h('div', { class: 'stamp-align-grid', hidden: true });
+  const RING = 92;
+  const ring = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  ring.setAttribute('class', 'stamp-ring');
+  const stage = h('div', { class: 'stamp-stage', tabIndex: -1 }, sizer, empty, view, grid, ring, toleranceLabel, cursor, actions);
+  stage.style.setProperty('--rotate-cursor', ROTATE_CURSOR);
   const tip = h('div', { class: 'stamp-tip' });
   const auto = button('자동', { icon: 'sparkle', kind: 'primary', onClick: runAuto });
   const wand = button('배경 지우기', { icon: 'wand', kind: 'split-main', onClick: () => setMode('wand') });
@@ -196,16 +207,20 @@ export function editStamp(app, blob, fileName) {
   const size = h('input', { type: 'range', min: 4, max: 60, value: app.settings.stampBrushSize ?? 16, 'aria-label': '굵기' });
   const sizeValue = h('output');
   const sizeField = h('label', { class: 'stamp-range' }, '굵기', size, sizeValue);
-  const angle = h('input', { type: 'range', min: -45, max: 45, step: 0.5, value: 0, 'aria-label': '회전' });
-  const angleValue = h('output');
-  const angleField = h('label', { class: 'stamp-range' }, '회전', angle, angleValue);
+  const angle = h('input', { type: 'range', min: -45, max: 45, step: 0.1, value: 0, 'aria-label': '회전', class: 'stamp-angle' });
+  // 각도 칸: 전체 각도(-180~180)를 바로 적는다. 옆 단추는 0.5°씩
+  const angleValue = h('input', { type: 'number', class: 'inp inp-sm stamp-angle-num', min: -180, max: 180, step: 0.1, value: 0, 'aria-label': '회전 각도' });
+  const angleDown = button('−', { kind: 'stamp-nudge', title: '0.5° 왼쪽으로', onClick: () => { setTotal(angleOf() - 0.5); flashGrid(); } });
+  const angleUp = button('+', { kind: 'stamp-nudge', title: '0.5° 오른쪽으로', onClick: () => { setTotal(angleOf() + 0.5); flashGrid(); } });
+  for (const b of [angleDown, angleUp]) b.setAttribute('aria-label', b.title);
+  const angleField = h('div', { class: 'stamp-range stamp-angle-field' }, h('span', null, '회전'), angle, angleDown, angleValue, h('span', null, '°'), angleUp);
   const ccw = button('90°', { icon: 'rotateCcw', title: '왼쪽으로 90° 회전', onClick: () => turn(-90) });
   const cw = button('90°', { icon: 'rotateCw', title: '오른쪽으로 90° 회전', onClick: () => turn(90) });
   for (const b of [ccw, cw]) b.setAttribute('aria-label', b.title);
   const toolbar = h('div', { class: 'stamp-toolbar' }, auto, h('div', { class: 'split' }, wand, scope), brush, eraser, sizeField,
     h('div', { class: 'stamp-rotation' }, angleField, ccw, cw));
   const dialog = namedDialog('새 도장', 720, [toolbar, tip, stage], '도장', stampPixels, false);
-  const controls = [auto, wand, scope, brush, eraser, size, angle, ccw, cw];
+  const controls = [auto, wand, scope, brush, eraser, size, angle, angleValue, angleDown, angleUp, ccw, cw];
   const angleOf = () => quarter + fine;
   const radians = () => angleOf() * Math.PI / 180;
   const copy = () => new ImageData(new Uint8ClampedArray(pixels.data), pixels.width, pixels.height);
@@ -220,7 +235,7 @@ export function editStamp(app, blob, fileName) {
     zoom = 1;
     pointer = null;
     angle.value = 0;
-    angleValue.value = '0°';
+    angleValue.value = 0;
   }
 
   function refresh() {
@@ -236,6 +251,7 @@ export function editStamp(app, blob, fileName) {
     view.hidden = sizer.hidden = actions.hidden = tip.hidden = !ready;
     empty.hidden = ready;
     stage.classList.toggle('empty', !ready);
+    drawRing();
     stage.setAttribute('aria-busy', String(Boolean(worker || loading)));
     sizeField.hidden = mode === 'wand';
     showCursor();
@@ -247,7 +263,7 @@ export function editStamp(app, blob, fileName) {
       button.classList.toggle('on', mode === name);
       button.setAttribute('aria-pressed', String(mode === name));
     }
-    tip.textContent = tips[mode];
+    tip.textContent = tips[mode] + ' 눈금 고리를 끌면 돌아갑니다(Shift를 누르면 15°씩).';
     refresh();
   }
 
@@ -257,23 +273,82 @@ export function editStamp(app, blob, fileName) {
     ctx.drawImage(src, 0, 0, view.width, view.height);
   }
 
+  // 그림 대각선이 들어가는 원 바깥에 눈금 고리를 두므로, 어느 각도로 돌려도 크기가 그대로다
   function positionView() {
-    const cos = Math.abs(Math.cos(radians())), sin = Math.abs(Math.sin(radians()));
-    const w = view.width, hgt = view.height;
-    const rw = cos * w + sin * hgt, rh = sin * w + cos * hgt;
-    view.style.width = `min(${w}px, ${100 * w / rw}cqw, ${48 * w / rh}vh, ${400 * w / rh}px)`;
-    sizer.style.height = `max(96px, min(${rh}px, ${100 * rh / rw}cqw, 400px, 48vh))`;
+    const w = view.width, hgt = view.height, D = Math.hypot(w, hgt);
+    const fit = `min(${D}px, 86cqw - ${RING}px, 46vh - ${RING}px, 360px)`;
+    view.style.width = `calc(${fit} * ${w / D})`;
+    sizer.style.height = `calc(max(96px, ${fit}) + ${RING}px)`;
     view.style.transform = `translate(-50%, -50%) translate(${panX}px, ${panY}px) scale(${zoom}) rotate(${angleOf()}deg)`;
     showCursor();
+    drawRing();
   }
+
+  function drawRing() {
+    const on = Boolean(pixels) && zoom === 1 && !stage.classList.contains('empty') && stage.clientWidth > 0;
+    ring.style.display = on ? '' : 'none';
+    if (!on) return;
+    const cx = stage.clientWidth / 2 + panX, cy = stage.clientHeight / 2 + panY;
+    const R = Math.hypot(view.offsetWidth, view.offsetHeight) / 2 + 14, a = angleOf();
+    const f = v => Math.round(v * 10) / 10;
+    const at = (r, d) => { const q = (d - 90) * Math.PI / 180; return [f(cx + r * Math.cos(q)), f(cy + r * Math.sin(q))]; };
+    let out = `<circle class="ring-band" cx="${f(cx)}" cy="${f(cy)}" r="${f(R + 9)}"/>`;
+    for (let d = 0; d < 360; d += 5) {
+      const L = d % 90 === 0 ? 14 : d % 15 === 0 ? 9 : 5, [x1, y1] = at(R, d), [x2, y2] = at(R + L, d);
+      out += `<line class="${d % 15 ? 't1' : 't5'}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+    }
+    for (const d of [0, 90, 180, 270]) { const [x, y] = at(R + 26, d); out += `<text x="${x}" y="${f(y + 4)}">${d === 270 ? -90 : d}°</text>`; }
+    const [kx, ky] = at(R, a), [ix, iy] = at(R - 16, a);
+    out += `<line class="ring-needle" x1="${ix}" y1="${iy}" x2="${kx}" y2="${ky}"/><circle class="ring-knob" cx="${kx}" cy="${ky}" r="9"/>`;
+    ring.innerHTML = out;
+  }
+  new ResizeObserver((_, ro) => { if (!stage.isConnected) ro.disconnect(); else drawRing(); }).observe(stage);
+  ring.addEventListener('pointerdown', e => {
+    if (auto.disabled || e.button !== 0 || !e.target.closest('.ring-band, .ring-knob')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragging = true;
+    refresh();
+    rotateDrag(e);
+  });
 
   function turn(delta, value = fine) {
     quarter = (quarter + delta) % 360;
-    fine = clamp(value, -45, 45);
+    fine = clamp(Math.round(value * 10) / 10, -45, 45);
     angle.value = fine;
-    angleValue.value = angleOf() + '°';
+    if (document.activeElement !== angleValue) angleValue.value = normAngle(angleOf());
     positionView();
     if (pixels) reset.disabled = Boolean(worker || loading || dragging) || (atInitial && !angleOf());
+  }
+
+  // 전체 각도를 90° 단위(quarter)와 ±45° 안의 미세 각도(fine)로 나눠 넣는다
+  function setTotal(total) {
+    const t = normAngle(total), q = Math.round(t / 90) * 90;
+    quarter = q;
+    turn(0, t - q);
+  }
+
+  let gridTimer = 0;
+  function flashGrid(hold = false) {
+    clearTimeout(gridTimer);
+    grid.hidden = false;
+    if (!hold) gridTimer = setTimeout(() => { grid.hidden = true; }, 700);
+  }
+
+  // 그림 바깥 띠를 끌어 돌리기: 가운데에서 멀리 잡을수록 세밀하게 돈다
+  function rotateDrag(e) {
+    const r = view.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const a0 = Math.atan2(e.clientY - cy, e.clientX - cx), start = angleOf();
+    flashGrid(true);
+    dragTrack(e, {
+      cursor: ROTATE_CURSOR,
+      move: ev => {
+        const t = start + (Math.atan2(ev.clientY - cy, ev.clientX - cx) - a0) * 180 / Math.PI;
+        setTotal(ev.shiftKey ? Math.round(t / 15) * 15 : t);
+      },
+      end: () => { flashGrid(); endGesture(); }
+    });
   }
 
   async function loadImage(file, name) {
@@ -499,19 +574,24 @@ export function editStamp(app, blob, fileName) {
     refresh();
   }
 
+  const onBand = e => e.target === stage || e.target === sizer;
   stage.addEventListener('pointerdown', e => {
-    if (auto.disabled || e.button !== 0 || (e.target !== view && !(space && e.target === stage))) return;
+    if (auto.disabled || e.button !== 0 || (e.target !== view && !onBand(e))) return;
     e.preventDefault();
     dragging = true;
     refresh();
-    if (space) {
+    if (!space && e.target !== view) rotateDrag(e);
+    else if (space) {
       const x = panX, y = panY;
       dragTrack(e, { cursor: 'grabbing', move: (ev, dx, dy) => { panX = x + dx; panY = y + dy; positionView(); }, end: endGesture });
     } else if (mode === 'wand') wandStroke(e);
     else brushStroke(e);
   });
-  stage.addEventListener('pointermove', e => { pointer = e.target.closest('button') ? null : e; alt = e.altKey; showCursor(); });
-  stage.addEventListener('pointerleave', () => { pointer = null; showCursor(); });
+  stage.addEventListener('pointermove', e => {
+    pointer = e.target.closest('button') ? null : e; alt = e.altKey; showCursor();
+    stage.classList.toggle('stamp-rotate-zone', Boolean(pixels) && !space && !dragging && !auto.disabled && onBand(e));
+  });
+  stage.addEventListener('pointerleave', () => { pointer = null; showCursor(); stage.classList.remove('stamp-rotate-zone'); });
   stage.addEventListener('wheel', e => {
     if (auto.disabled || (!e.ctrlKey && !e.shiftKey)) return;
     e.preventDefault();
@@ -525,7 +605,7 @@ export function editStamp(app, blob, fileName) {
       panY = next === 1 ? 0 : y - (y - panY) * next / zoom;
       zoom = next;
       positionView();
-    } else turn(0, fine + (delta < 0 ? -0.5 : 0.5));
+    } else { turn(0, fine + (delta < 0 ? -0.5 : 0.5)); flashGrid(); }
   }, { passive: false });
 
   size.addEventListener('input', () => {
@@ -534,8 +614,14 @@ export function editStamp(app, blob, fileName) {
     showCursor();
   });
   sizeValue.value = size.value + 'px';
-  angle.addEventListener('input', () => turn(0, Number(angle.value)));
+  angle.addEventListener('input', () => { turn(0, Number(angle.value)); flashGrid(); });
   angle.addEventListener('dblclick', () => { quarter = 0; turn(0, 0); });
+  angleValue.addEventListener('input', () => {
+    const v = Number(angleValue.value);
+    if (angleValue.value !== '' && Number.isFinite(v)) { setTotal(v); flashGrid(); }
+  });
+  angleValue.addEventListener('blur', () => { angleValue.value = normAngle(angleOf()); });
+  angleValue.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); angleValue.blur(); } });
 
   const fileDrag = e => {
     if (!e.dataTransfer?.types.includes('Files')) return false;
@@ -599,7 +685,11 @@ export function editStamp(app, blob, fileName) {
   clearImage();
   setMode('wand');
   if (blob) importImage(blob, fileName);
-  return dialog.result.finally(() => {
+  return dialog.result.then(res => {
+    telemetry?.metric('use', 'stamp.act.cutout');
+    telemetry?.metric('use', res ? 'stamp.res.done' : 'stamp.res.cancel');
+    return res;
+  }).finally(() => {
     closed = true;
     worker?.terminate();
     window.removeEventListener('paste', paste, true);
@@ -669,5 +759,9 @@ export function drawSignature() {
     widths.el, button('다시 그리기', { onClick: () => ctx.clearRect(0, 0, W, H) }));
   const drawingArea = h('div', { class: 'stamp-pad' }, view);
   return namedDialog('서명 그리기', 648, [toolbar, drawingArea], '서명',
-    () => ctx.getImageData(0, 0, view.width, view.height)).result;
+    () => ctx.getImageData(0, 0, view.width, view.height)).result.then(res => {
+    telemetry?.metric('use', 'stamp.act.sign');
+    telemetry?.metric('use', res ? 'stamp.res.done' : 'stamp.res.cancel');
+    return res;
+  });
 }

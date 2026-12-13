@@ -1,10 +1,10 @@
 import { h, openDialog, toast, toastError } from './ui.js';
 
-const REPORT_ISSUE_ENABLED = false;
+const REPORT_ISSUE_ENABLED = true;
 const MAX_LENGTH = 200;
 
-export function isIssueReportEnabled(testOverride) {
-  return REPORT_ISSUE_ENABLED || testOverride === true;
+export function isIssueReportEnabled(testOverride, reportReach = 'unknown') {
+  return testOverride === true || (REPORT_ISSUE_ENABLED && reportReach === 'ok');
 }
 
 export async function openIssueReport(client) {

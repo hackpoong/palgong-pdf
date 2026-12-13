@@ -65,7 +65,7 @@ function Copy-Source([string]$RelativePath) {
 
 $publicScripts = @('build-assets.mjs', 'build-tauri.mjs', 'prepare-tauri.mjs', 'make-icon.js', 'release.ps1', 'export-public.ps1',
     'test-engine.mjs', 'testlib.mjs', 'gwanoe-check.mjs', 'hwpx-structure.mjs', 'make-notices.mjs')
-$entries = @('app', 'main', 'resources', 'scripts', 'src-tauri', 'package.json', 'package-lock.json', 'README.md', 'LICENSE')
+$entries = @('app', 'crates', 'main', 'resources', 'scripts', 'src-tauri', 'package.json', 'package-lock.json', 'README.md', 'LICENSE')
 if (Test-Path -LiteralPath (Join-Path $source 'vendor\hwp')) { $entries += 'vendor\hwp' }
 foreach ($entry in $entries) { Copy-Source $entry }
 Write-Host "공개 소스 복사 완료 $destinationPath"

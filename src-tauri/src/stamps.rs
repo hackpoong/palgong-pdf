@@ -254,15 +254,50 @@ async fn read_seeded(path: &Path) -> Result<Vec<String>, String> {
 }
 
 async fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = PathBuf::from(format!("{}.tmp", file.display()));
+    // 임시 파일 이름을 겹치지 않게 하고, 백신·색인 프로그램이 잠깐 잡고 있어도 몇 번 다시 바꿔 본다
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = PathBuf::from(format!("{}.{}-{n}.tmp", file.display(), std::process::id()));
     let res: std::io::Result<()> = async {
         tokio::fs::write(&temp, bytes).await?;
-        tokio::fs::rename(&temp, file).await?;
-        Ok(())
+        let mut tries = 0;
+        loop {
+            match tokio::fs::rename(&temp, file).await {
+                Ok(()) => return Ok(()),
+                Err(e) if tries < 5 => {
+                    let _ = e;
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(60 * tries)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
     .await;
     let _ = tokio::fs::remove_file(&temp).await;
     res.map_err(|_| "도장 파일을 처리하지 못했습니다.".to_string())
+}
+
+// 그림 파일이 없어진 도장은 목록에서 뺀다. 기본 도장이면 「이미 넣음」 표시도 지워 다음에 다시 만들어지게 한다.
+async fn drop_missing(dir: &Path, list: &mut Vec<StampEntry>, seeded: &mut Vec<String>) -> Result<(), String> {
+    let mut gone = Vec::new();
+    for stamp in list.iter() {
+        let Ok(file) = file_of(dir, &stamp.id) else { continue };
+        if tokio::fs::metadata(&file).await.is_err() {
+            gone.push(stamp.id.clone());
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    list.retain(|s| !gone.contains(&s.id));
+    write_list(&index_path(dir), list).await?;
+    let before = seeded.len();
+    seeded.retain(|id| !gone.contains(id));
+    if seeded.len() != before {
+        write_seeded(&seeded_path(dir), seeded).await?;
+    }
+    Ok(())
 }
 
 async fn write_list(index: &Path, list: &[StampEntry]) -> Result<(), String> {
@@ -356,6 +391,7 @@ pub async fn stamps_list(state: State<'_, Arc<AppState>>) -> Result<Vec<StampEnt
     let mut list = read_list(&index_path(&dir)).await?;
     let mut seeded = read_seeded(&seeded_path(&dir)).await?;
     migrate_legacy(&dir, &mut list, &mut seeded).await?;
+    drop_missing(&dir, &mut list, &mut seeded).await?;
     Ok(sort_list(list))
 }
 
@@ -366,6 +402,7 @@ pub async fn stamps_seeded(state: State<'_, Arc<AppState>>) -> Result<Vec<String
     let mut list = read_list(&index_path(&dir)).await?;
     let mut seeded = read_seeded(&seeded_path(&dir)).await?;
     migrate_legacy(&dir, &mut list, &mut seeded).await?;
+    drop_missing(&dir, &mut list, &mut seeded).await?;
     Ok(seeded)
 }
 
@@ -469,11 +506,11 @@ async fn save_inner(
         .await
         .map_err(|_| "도장 파일을 처리하지 못했습니다.".to_string())?;
     let old_bytes = if prev_idx.is_some() {
-        Some(
-            tokio::fs::read(&file)
-                .await
-                .map_err(|_| "도장 파일을 처리하지 못했습니다.".to_string())?,
-        )
+        match tokio::fs::read(&file).await {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err("도장 파일을 처리하지 못했습니다.".to_string()),
+        }
     } else {
         None
     };

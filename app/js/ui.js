@@ -155,13 +155,34 @@ export function startHwpConversion(file, { beside = false, count = '' } = {}) {
   const label = '한글 문서를 PDF로 바꾸는 중…' + count;
   const cancel = () => { api.cancel?.(request).catch(() => {}); };
   const progress = progressToast(label, cancel, label);
-  const update = status => progress.set(0, status.access ? '한글 창에서 [접근 허용]을 눌러 주세요' : label);
+  let accessStart = 0;
+  const finishAccess = () => {
+    if (!accessStart) return;
+    telemetry?.metric('use', 'hwp.access_wait');
+    telemetry?.ms('hwpAccess', performance.now() - accessStart);
+    accessStart = 0;
+  };
+  const update = status => {
+    if (status.access && !accessStart) accessStart = performance.now();
+    else if (!status.access && accessStart) finishAccess();
+    progress.set(0, status.access ? '한글 창에서 [접근 허용]을 눌러 주세요' : label);
+  };
   const finish = telemetry?.begin('hwp2pdf');
+  telemetry?.via('hwp2pdf', 'ui');
+  telemetry?.metric('use', /\.hwpx$/i.test(file) ? 'hwp.ext.hwpx' : 'hwp.ext.hwp');
   const promise = (beside ? api.toPdfBeside(file, request, update) : api.toPdf(file, request, update)).then(result => {
+    finishAccess();
     finish?.(result.ok ? 'done' : result.error === 'canceled' ? 'cancel' : 'fail');
+    if (beside) telemetry?.metric('use', result.ok ? 'hwp.beside.done' : 'hwp.beside.fail');
+    if (!result.ok) {
+      if (result.error === 'nohwp') telemetry?.errCode('HWP_MISSING');
+      else if (result.error === 'canceled') telemetry?.errCode('HWP_CANCELED');
+    }
     return result;
   }, error => {
+    finishAccess();
     finish?.('fail');
+    if (beside) telemetry?.metric('use', 'hwp.beside.fail');
     throw error;
   }).finally(() => progress.done());
   return { cancel, promise };
@@ -1087,6 +1108,7 @@ export function errorBox(title, error, { text = error?.message ?? String(error),
   const client = telemetry;
   if (!client) return openDialog({ title, content: body, width: 440 }).result;
   client.recordIssueError(error, title);
+  if (!client.canReportError?.()) return openDialog({ title, content: body, width: 440 }).result;
   const diagnostic = client.diagnostic(error, text, literals);
   if (unhandled) {
     if (client.seen.has(diagnostic.key)) return;
@@ -1111,13 +1133,16 @@ export function errorBox(title, error, { text = error?.message ?? String(error),
     client.saveSetting('telemetryErrors', checked);
     details.hidden = !checked;
   });
+  let sending = false;
   return openDialog({
     title, width: 440, closeButton: true,
     content: [body, h('div', { class: 'error-report' }, check.el, details)]
-  }).result.then(confirmed => {
-    if (confirmed !== true || !check.input.checked || client.sent.has(diagnostic.key)) return;
-    client.sent.add(diagnostic.key);
-    client.post(diagnostic.payload(note.value));
+  }).result.then(async confirmed => {
+    if (confirmed !== true || !check.input.checked || client.sent.has(diagnostic.key) || sending) return;
+    sending = true;
+    try {
+      if (await client.post(diagnostic.payload(note.value))) client.sent.add(diagnostic.key);
+    } finally { sending = false; }
   });
 }
 

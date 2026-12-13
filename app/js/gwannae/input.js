@@ -4,6 +4,7 @@ import { alertBox, baseName, button, dirName, h, icon, iconButton, isPdfPath, op
 import { parseTrips } from './parse.js';
 import { findSavedDocument, GwannaeSession, parseTripFiles } from './session.js';
 import { PEOPLE_DIALOG_WIDTH, checkerField, createPeopleTable, deptPlaceholder, focusInvalid } from './modals.js';
+import { telemetry } from '../telemetry.js';
 
 const TITLE = '관내출장 서류 만들기';
 export const TRIP_REPORT_HELP = '인사랑(서무) › 출장관리 › 출장내역조회 › 조회 후 내역출력 › 저장 (*.pdf)';
@@ -60,6 +61,10 @@ export async function readReports(paths, { path: initialPath, password } = {}) {
     }
   } finally {
     engine.terminate();
+  }
+  if (paths.length) {
+    const kind = files.length && !errors.length ? 'all' : files.length ? 'partial' : 'fail';
+    telemetry?.metric('use', 'gwannae.read.' + kind);
   }
   return { files, errors };
 }

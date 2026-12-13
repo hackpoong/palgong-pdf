@@ -3,6 +3,7 @@
 import { h, icon, iconButton, clamp, debounce, rafThrottle, toast } from './ui.js';
 import { hexToRgb } from './engine/shared.js';
 import { commandSource, matchCommands, recentCommandIds, runCommand } from './palette.js';
+import { telemetry } from './telemetry.js';
 
 const MAX_ROWS = 300;   // 문서 결과는 앞에서부터 이만큼만 목록에 그린다(표시 줄·이동은 전체).
 const MAX_COMMANDS = 8;
@@ -189,6 +190,8 @@ export class FindBar {
     t.jobBegin();
     // Ctrl+K로 열었으면 문서 결과로 화면을 옮기지 않는다(기능을 찾는 중일 수 있다).
     let jumped = this.mode === 'cmd';
+    let hadErr = false, totalHits = 0;
+    const t0 = performance.now();
     try {
       for (let k = 0; k < order.length; k++) {
         const p = t.model.pages[order[k]];
@@ -196,12 +199,18 @@ export class FindBar {
         const key = p.src + ':' + p.idx;
         if (!this.cache.has(key)) {
           let hits = [];
-          try { hits = await t.findOnPage(p, spec); } catch (e) { hits = []; }
-          if (tk !== this.token) return;
+          try { hits = await t.findOnPage(p, spec); } catch (e) { hits = []; hadErr = true; }
+          if (tk !== this.token) {
+            telemetry?.metric('use', 'find.doc.cancel');
+            return;
+          }
           this.cache.set(key, hits);
         }
-        if (!jumped && this.cache.get(key).length) {
+        const pageHits = this.cache.get(key).length;
+        totalHits += pageHits;
+        if (!jumped && pageHits) {
           jumped = true;
+          telemetry?.ms('find', performance.now() - t0);
           const list = this.results();
           const at = list.findIndex(r => r.pi === order[k]);
           this.go(at >= 0 ? at : 0, true, list);
@@ -209,6 +218,7 @@ export class FindBar {
         if ((k & 7) === 7 || k === order.length - 1) { this.paint(); }
       }
       this.done = true;
+      telemetry?.metric('use', hadErr ? 'find.doc.partial' : totalHits > 0 ? 'find.doc.hit' : 'find.doc.zero');
       if (!this.curRef) this.pos = -1;
       this.paint();
     } finally {
@@ -315,6 +325,7 @@ export class FindBar {
 
   runCommand(command) {
     if (!command || command.disabled) return;
+    telemetry?.metric('use', 'find.cmd.done');
     this.close();
     runCommand(this.tab.app, command);
   }
@@ -372,7 +383,7 @@ export class FindBar {
     if (o.running) {
       return h('div', { class: 'fs-ocr', role: 'status' }, icon('docText', 16),
         h('span', null, o.n ? `글자 인식 중… ${o.i}/${o.n}페이지 · 끝나면 결과가 여기에 나옵니다` : '글자 인식 중…'),
-        h('button', { type: 'button', class: 'btn fs-ocr-b', onclick: () => t.stopOcr() }, '중지'));
+        h('button', { type: 'button', class: 'btn fs-ocr-b', onclick: () => t.stopOcr(true) }, '중지'));
     }
     const s = o.seconds, time = s < 60 ? `약 ${s}초` : `약 ${Math.round(s / 60)}분`;
     return h('div', { class: 'fs-ocr', role: 'status' }, icon('docText', 16),
@@ -432,6 +443,7 @@ export class FindBar {
   maskAll() {
     const t = this.tab, results = this.results();
     if (!this.done || !results.length) return;
+    telemetry?.metric('use', 'mask.mode.find');
     const color = hexToRgb(t.maskColor || '#000000');
     t.groupUndo(() => {
       for (const r of results) {

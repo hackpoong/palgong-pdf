@@ -56,11 +56,20 @@ pub struct StateStore {
     pub save_scheduled: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenJump {
+    pub path: String,
+    pub page: Option<i64>,
+    pub find: Option<String>,
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub state_path: PathBuf,
     pub data: Mutex<StateStore>,
     pub pending_open: Mutex<Vec<String>>,
+    pub pending_jump: Mutex<Option<OpenJump>>,
     pub write_paths: Mutex<crate::files::WritePaths>,
     pub pending_verbs: Mutex<Vec<Value>>,
     pub renderer_ready: AtomicBool,
@@ -76,6 +85,9 @@ pub struct AppState {
     pub verbs: VerbManager,
     pub converting: AtomicUsize,
     pub update: UpdateManager,
+    pub net: crate::net::NetState,
+    pub native_telemetry: crate::telemetry::NativeTelemetry,
+    pub previous_run_version: Mutex<Option<String>>,
     pub timing: StartupTiming,
     /// 미리 띄우거나 닫은 창은 사용자가 부를 때까지 보이지 않는다.
     pub start_hidden: AtomicBool,
@@ -91,6 +103,7 @@ pub struct ReadyInfo {
     pub files: Vec<String>,
     pub verbs: Vec<Value>,
     pub version: String,
+    pub previous_version: Option<String>,
     pub state: Value,
     pub packaged: bool,
     pub kind: &'static str,
@@ -154,6 +167,33 @@ pub fn load_state(state_path: &Path) -> Value {
         state["settings"] = json!({});
     }
     state
+}
+
+/// 설치 프로그램이 부른다: `--components pdf=1,auto=1,finder=1` → 설정의 pdfEnabled·automation·finderEnabled
+pub fn write_components(spec: &str) {
+    let path = user_data_dir().join("onpdf-state.json");
+    let mut state = load_state(&path);
+    for part in spec.split(',') {
+        let mut kv = part.splitn(2, '=');
+        let (Some(k), Some(v)) = (kv.next(), kv.next()) else { continue };
+        let on = v.trim() == "1";
+        let key = match k.trim() {
+            "pdf" => "pdfEnabled",
+            "auto" => "automation",
+            "finder" => "finderEnabled",
+            _ => continue,
+        };
+        state["settings"][key] = json!(on);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    if let Ok(text) = serde_json::to_string(&state) {
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 pub fn flush_state(app_state: &AppState) {
@@ -223,10 +263,12 @@ pub fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> ReadyInfo {
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     let test = is_test_mode();
+    let previous_version = state.previous_run_version.lock().unwrap().clone();
     ReadyInfo {
         files,
         verbs,
         version: app.package_info().version.to_string(),
+        previous_version,
         state: saved_state,
         packaged,
         kind: crate::register::kind(),

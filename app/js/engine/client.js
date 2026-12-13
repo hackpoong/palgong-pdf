@@ -1,6 +1,7 @@
 // 엔진 워커 호출 래퍼. 렌더 요청은 우선순위 큐로 한 번에 하나씩만 보내 최신 화면을 먼저 그린다.
 // 묶은 판(Tauri 설치본)은 <meta name="onpdf-worker">로 묶은 워커 파일을 알려 준다. 위치는 문서 기준이다.
 import { toastError } from '../ui.js';
+import { telemetry } from '../telemetry.js';
 
 const WORKER_META = globalThis.document?.querySelector('meta[name="onpdf-worker"]');
 const WORKER_URL = WORKER_META ? new URL(WORKER_META.content, document.baseURI) : new URL('./worker.js', import.meta.url);
@@ -8,7 +9,9 @@ const WATCHDOG_MS = 90_000;
 const TIMEOUT_TEXT = '작업이 응답하지 않아 멈췄어요. 다시 해 주세요.';
 
 export class Engine {
-  constructor() {
+  constructor(role = 'viewer') {
+    this.role = role;
+    this.lastCmdCat = 'edit';
     // boot.js가 미리 띄운 워커가 있으면 넘겨받는다(파일로 시작할 때 첫 쪽을 빨리 그리기 위해).
     const early = globalThis.__ONPDF_EARLY_ENGINE;
     if (early) globalThis.__ONPDF_EARLY_ENGINE = null;
@@ -40,6 +43,10 @@ export class Engine {
   }
 
   _crash(reason) {
+    telemetry?.metric('use', 'engine.worker.' + this.role);
+    telemetry?.metric('use', 'engine.cmd.' + (this.lastCmdCat || 'edit'));
+    telemetry?.metric('use', 'engine.res.crash');
+    telemetry?.count('engine', 'fail');
     const err = Object.assign(new Error('PDF 엔진이 멈췄습니다' + (reason?.message ? ' · ' + reason.message : '')), { code: 'ENGINE_STOPPED' });
     if (reason?.error?.stack || reason?.stack) err.stack = reason.error?.stack || reason.stack;
     else if (reason?.filename) err.stack = `${err.message}\n    at ${reason.filename}:${reason.lineno}:${reason.colno}`;
@@ -80,6 +87,10 @@ export class Engine {
   }
 
   _timeOut() {
+    telemetry?.metric('use', 'engine.worker.' + this.role);
+    telemetry?.metric('use', 'engine.cmd.' + (this.lastCmdCat || 'edit'));
+    telemetry?.metric('use', 'engine.res.timeout');
+    telemetry?.count('engine', 'fail');
     const error = Object.assign(new Error(TIMEOUT_TEXT), { code: 'ENGINE_TIMEOUT' });
     this._stop(error);
     if (globalThis.document?.body) toastError(TIMEOUT_TEXT);
@@ -87,6 +98,7 @@ export class Engine {
 
   call(cmd, args, transfer, hooks) {
     if (this.dead) return Promise.reject(this.stopReason);
+    this.lastCmdCat = cmd === 'open' ? 'open' : (cmd === 'render' || cmd === 'ocrPng') ? 'render' : 'edit';
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       this.calls.set(id, { resolve, reject, onProgress: hooks && hooks.onProgress, onPart: hooks && hooks.onPart });
@@ -190,7 +202,7 @@ export function jobTransfers(spec) {
 
 // 일회용 작업 실행. 반환: {promise, cancel}
 export function runJob(cmd, spec, hooks = {}) {
-  const eng = new Engine();
+  const eng = new Engine(hooks.role || 'export');
   const promise = eng.call(cmd, { spec }, jobTransfers(spec), hooks).finally(() => eng.terminate());
   return { promise, cancel: () => eng.terminate() };
 }

@@ -103,6 +103,8 @@ export async function exportGwannae(doc, kind) {
     doc.recordExport(model, at);
     toast('저장했습니다', { title: path, actions: [{ label: '폴더 열기', onClick: () => native.reveal(path) }] });
     measure?.('done', undefined, pdf ? kind === 'sheet' ? 1 : model.pages.length : undefined);
+    tab.panel?.markApplied('gwannae');
+    telemetry?.metric('use', 'gwannae.out.' + (kind === 'full' ? 'evidence' : kind === 'sheet' ? 'pdf' : 'upload'));
     return true;
   } catch (error) {
     measure?.(error.code === 'CANCELED' ? 'cancel' : 'fail');

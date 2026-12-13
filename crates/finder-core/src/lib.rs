@@ -1,0 +1,14 @@
+pub mod db;
+pub mod fileinfo;
+pub mod indexer;
+pub mod ocr;
+pub mod parsers;
+pub mod paths;
+pub mod pdfview;
+pub mod preview_proc;
+pub mod recent;
+pub mod search;
+pub mod settings;
+pub mod watcher;
+pub mod worker;
+pub mod migrate;

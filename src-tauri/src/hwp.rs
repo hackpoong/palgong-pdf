@@ -427,6 +427,7 @@ async fn convert_request(
     progress: Option<&Channel<HwpProgress>>,
 ) -> Result<(), &'static str> {
     let mut stage = if w.initialized { "" } else { "init" };
+    let mut access_started: Option<Instant> = None;
     let mut deadline = Instant::now() + Duration::from_secs(if stage == "init" { 90 } else { 30 });
     let send = async {
         let stdin = w.stdin.as_mut().ok_or("worker")?;
@@ -461,6 +462,15 @@ async fn convert_request(
         }
         if let Some(next) = line.stage.as_deref() {
             let access = line.access.unwrap_or(false);
+            if access && access_started.is_none() {
+                access_started = Some(Instant::now());
+            } else if !access {
+                if let Some(t0) = access_started.take() {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let key = format!("hwpAccessMs.{}", crate::telemetry::bucket_ms(ms));
+                    state.native_telemetry.record(&state.data_dir, &[("hwp.access_wait", 1)], &[(&key, 1)], false);
+                }
+            }
             let (name, secs) = match next {
                 "init" => ("init", 90),
                 "module" => ("module", 30),
@@ -481,6 +491,11 @@ async fn convert_request(
             }
         }
         if let Some(ok) = line.ok {
+            if let Some(t0) = access_started.take() {
+                let ms = t0.elapsed().as_millis() as u64;
+                let key = format!("hwpAccessMs.{}", crate::telemetry::bucket_ms(ms));
+                state.native_telemetry.record(&state.data_dir, &[("hwp.access_wait", 1)], &[(&key, 1)], false);
+            }
             w.initialized |= ok;
             if line.clear == Some(true) {
                 w.clear = Some((id, deadline));

@@ -6,14 +6,15 @@ import {
 } from './ui.js';
 import { fetchFile } from './doc.js';
 import { doneToast, defaultSaveDir, defaultSavePath, rememberSaveDir, imageExportDefaults, rememberImageExport,
-  outputSecurity, beginSave, writeParts, reportPartial, explainError, RASTER_REDUCED, hwpxDone } from './save.js';
-import { canReport } from './telemetry.js';
+  outputSecurity, beginSave, writeParts, reportPartial, explainError, RASTER_REDUCED, hwpxDone,
+  recordCompressMetrics, recordHwpxMetrics } from './save.js';
+import { telemetry, canReport, bucketCount } from './telemetry.js';
 
 export const QUICK = [
   { id: 'merge', group: 'page', icon: 'docMulti', title: 'PDF 병합', desc: '여러 PDF와 이미지를 순서대로 한 파일로 합칩니다.', accept: 'both', multi: true },
   { id: 'split', group: 'page', icon: 'cut', title: 'PDF 분할', desc: '페이지 사이를 잘라 여러 파일로 나눕니다.', accept: 'pdf', open: { grid: 'split' } },
   { id: 'organize', group: 'page', icon: 'grid', title: '페이지 정리', desc: '삽입·복제·회전·삭제·순서 변경을 한 화면에서 합니다.', accept: 'pdf', open: { mode: 'grid' } },
-  { id: 'scanClean', group: 'page', icon: 'sparkle', title: '스캔 정리', desc: '기울기를 바로잡고 글자를 선명하게 합니다.', accept: 'pdf', open: { tool: 'scanClean' } },
+  { id: 'scanClean', group: 'page', icon: 'sparkle', title: '스캔 문서 정리', desc: '방향·기울기·밝기를 맞추고 글자를 선명하게 합니다.', accept: 'pdf', open: { tool: 'scanClean' } },
   { id: 'extract', group: 'page', icon: 'docArrow', title: '페이지 추출', desc: '고른 페이지만 새 PDF로 저장합니다.', accept: 'pdf', open: { grid: 'extract' } },
   { id: 'compress', group: 'size', icon: 'compress', title: 'PDF 압축', desc: '이미지를 줄여 파일 용량을 낮춥니다.', accept: 'pdf' },
   { id: 'img2pdf', group: 'convert', icon: 'imageAdd', title: '이미지 → PDF', desc: '사진과 스캔 이미지를 PDF로 만듭니다.', accept: 'image', multi: true },
@@ -147,10 +148,11 @@ export class QuickTab {
       for (const p of ok.slice(1)) this.app.openPath(p, this.def.open);
       return;
     }
+    let addedCount = 0, failedCount = 0;
     for (const path of (this.def.multi ? ok : ok.slice(0, 1))) {
       if (this.disposed) return;
       if (isHwpPath(path)) {
-        await this.addHwp(path);
+        if (await this.addHwp(path)) addedCount++; else failedCount++;
         continue;
       }
       const kind = isImagePath(path) ? 'image' : 'pdf';
@@ -159,10 +161,15 @@ export class QuickTab {
         if (!info || this.disposed || this.saving) continue;
         const item = Object.assign({ id: uid('f'), path, name: baseName(path), kind, rot: 0 }, info);
         if (this.def.multi) this.items.push(item); else this.items = [item];
+        addedCount++;
       } catch (e) {
+        failedCount++;
         if (e.code === 'FILE_TOO_LARGE') toast(e.message, { kind: 'error' });
         else if (e.code !== 'ENGINE_TIMEOUT') await alertBox('파일을 열 수 없습니다', `${baseName(path)}\n${e.message}`);
       }
+    }
+    if (this.def.id === 'merge' && (addedCount > 0 || failedCount > 0)) {
+      telemetry?.metric('use', 'merge.add.' + (failedCount === 0 ? 'all' : addedCount > 0 ? 'partial' : 'fail'));
     }
     this.cancelJobs();
     this.estimates = null;
@@ -174,16 +181,18 @@ export class QuickTab {
     this.items.push(item);
     this.render();
     let failure;
+    let added = false;
     try {
       const task = startHwpConversion(path);
       item.cancelConversion = task.cancel;
       const result = await task.promise;
       delete item.cancelConversion;
-      if (this.disposed || !this.items.includes(item)) return;
+      if (this.disposed || !this.items.includes(item)) return false;
       if (result.ok) {
         const info = await this.probe(result.pdfPath, 'pdf');
         if (!info) throw new Error(HWP_ERRORS.open);
         Object.assign(item, info, { pdfPath: result.pdfPath });
+        added = true;
       } else if (result.error === 'canceled') {
         this.items = this.items.filter(it => it !== item);
         this.render();
@@ -201,6 +210,7 @@ export class QuickTab {
     if (failure && !this.disposed && (failure.code === 'nohwp' || canReport(failure))) {
       await errorBox('변환 실패', failure, { literals: [path, baseName(path)] });
     }
+    return added;
   }
 
   // ───────────── HWP → PDF ─────────────
@@ -640,6 +650,13 @@ export class QuickTab {
     if (!file || this.job || this.disposed) return;
     this.cancelJobs();
     const job = beginSave(this, this.runBtn, '저장 중…', d.id, this.items.reduce((sum, item) => sum + item.pageCount, 0));
+    if (d.id === 'merge') {
+      telemetry?.metric('use', 'merge.files.' + bucketCount(this.items.length));
+      const kinds = new Set(this.items.map(it => it.kind));
+      telemetry?.metric('use', 'merge.mix.' + (kinds.size > 1 ? 'mixed' : kinds.has('image') ? 'img' : 'pdf'));
+    } else if (d.id === 'img2pdf') {
+      telemetry?.metric('use', 'img2pdf.files.' + bucketCount(this.items.length));
+    }
     try {
       const prepare = async () => {
         const spec = await this.buildSpec(extra);
@@ -656,7 +673,9 @@ export class QuickTab {
       }
       job.write();
       const w = await native().write(file, result.bytes);
+      if (d.id === 'merge') telemetry?.metric('use', w.ok ? 'merge.write.done' : 'merge.write.fail');
       if (!w.ok) throw Object.assign(new Error(w.message), { code: w.code });
+      if (d.id === 'compress') recordCompressMetrics(extra.compress, first.size || 0, w.size || result.bytes.length, result.reduced);
       job.set(1);
       rememberSaveDir(this.app, dirName(file));
       doneToast(null, `${d.title} 완료 · ${baseName(file)} (${fmtBytes(w.size)})` + (result.reduced ? ' · ' + RASTER_REDUCED : ''), file, { app: this.app });
@@ -718,6 +737,7 @@ export class QuickTab {
       }
       if (folder) rememberSaveDir(this.app, folder);
       hwpxDone(written.at(-1).out, results);
+      recordHwpxMetrics(results);
       job.record('done');
     } catch (e) {
       job.record(e.code === 'CANCELED' ? 'cancel' : 'fail');
@@ -734,6 +754,7 @@ export class QuickTab {
     const folder = await native().folderDialog({ title: '이미지를 저장할 폴더 선택', defaultPath: defaultSaveDir(this.app, dir) });
     if (!folder || this.job || this.disposed) return;
     const job = beginSave(this, this.runBtn, '이미지로 저장하는 중…', 'pdf2img', it.pageCount);
+    telemetry?.metric('use', 'pdf2img.fmt.' + (o.format === 'jpg' ? 'jpeg' : 'png'));
     const written = [];
     let reduced = false;
     try {
@@ -744,8 +765,11 @@ export class QuickTab {
         part => { reduced ||= part.meta.reduced; });
       rememberSaveDir(this.app, folder);
       doneToast(null, `이미지 ${written.length}개를 저장했습니다` + (reduced ? ' · ' + RASTER_REDUCED : ''), written[0], { app: this.app });
+      if (reduced) telemetry?.metric('use', 'pdf2img.dpi_down');
+      telemetry?.metric('use', 'pdf2img.files.' + bucketCount(written.length));
       job.record('done');
     } catch (e) {
+      if (written.length > 0) telemetry?.metric('use', 'pdf2img.files.' + bucketCount(written.length));
       job.record(e.code === 'CANCELED' ? 'cancel' : 'fail');
       reportPartial('작업을 마치지 못했습니다', e, written);
     } finally {

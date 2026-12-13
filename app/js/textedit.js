@@ -1,6 +1,7 @@
 // PDF 본문의 글줄을 원래 자리에 고친다. 편집 중인 값은 확정할 때만 모델에 넣는다.
 import { h, clamp, iconButton, colorRow } from './ui.js';
 import { hexToRgb, rgbToHex, rectToDisp, toDisp, fromDisp } from './engine/shared.js';
+import { telemetry } from './telemetry.js';
 
 const FONT_ALIASES = [
   ['함초롬바탕', 'HCR Batang', 'HCRBatang', 'HANBatang'],
@@ -78,7 +79,7 @@ export function resolveOriginal(catalog, style) {
   const face = exact || bestFace(matches.length ? matches : (fallbackFaces.length ? fallbackFaces : catalog), bold, italic) || catalog[0];
   const fallbackLabel = face ? displayName(face.family) : fallback;
   const label = name ? displayName(matches.length ? face.family : baseName(name)) : fallbackLabel;
-  return { face, bold, italic, label: !matches.length && name ? `${label} (대신: ${fallbackLabel})` : label };
+  return { face, bold, italic, substituted: !matches.length && !!name, label: !matches.length && name ? `${label} (대신: ${fallbackLabel})` : label };
 }
 
 let catalogPromise;
@@ -569,8 +570,21 @@ export class TextEdit {
         if (ref) t.updateMark(ed.pageId, ref, patch);
         else ref = t.addMark(ed.pageId, { ...mk, ...patch });
       };
-      for (const style of ed.styles?.slice(1, ed.styleIndex + 1) || []) save(style);
+      const styles = ed.styles?.slice(1, ed.styleIndex + 1) || [];
+      for (const style of styles) save(style);
       if (mk.text !== ed.ta.value) save({ text: ed.ta.value });
+      if (!ed.ta.value.trim()) {
+        telemetry?.metric('use', 'textedit.act.delete');
+        telemetry?.metric('use', 'textedit.res.done');
+        t.panel?.markApplied('textedit');
+      } else if (styles.length > 0 || mk.text !== ed.ta.value) {
+        telemetry?.metric('use', 'textedit.act.edit');
+        telemetry?.metric('use', 'textedit.res.done');
+        telemetry?.metric('use', 'textedit.font.' + (ed.original?.substituted ? 'sub' : 'orig'));
+        t.panel?.markApplied('textedit');
+      }
+    } else if (!commit) {
+      telemetry?.metric('use', 'textedit.res.cancel');
     }
     this.an.redrawPage(ed.pageId);
     this.tab.emit('annotEdit');

@@ -14,7 +14,7 @@ import { extractPage, overlaps } from '../hwpx/extract.js';
 import { baselineLines } from '../hwpx/layout.js';
 import { scanArtwork } from '../hwpx/scan.js';
 import { findTables } from '../hwpx/table.js';
-import { inspectScan, angledScanCoverage, scanRaster, scanExtent, scanOcrChoice, scanIsBlank, sharpenScan, scanDeskew, scanJpeg } from './scan-clean.js';
+import { inspectScan, angledScanCoverage, scanRaster, scanExtent, scanOcrChoice, scanIsBlank, sharpenScan, scanDeskew, scanJpeg, toneScan } from './scan-clean.js';
 
 const GWANOE_ATTACHMENT = 'palgongpdf-gwanoe.json';
 
@@ -279,9 +279,21 @@ export function createEngine(mupdf) {
       stripped: new Map(), pages: new Map(), texts: new Map()
     };
     sources.set(id, S);
-    let encrypted = false;
+    let encrypted = false, docKind = 'unknown';
     try { const enc = doc.getMetaData('encryption'); encrypted = !!enc && enc !== 'None'; } catch (e) { /* 무시 */ }
-    return { pageCount: doc.countPages(), sizes: pageSizes(doc, activity), encrypted };
+    if (S.kind === 'pdf') {
+      const g = k => { try { return doc.getMetaData(k) || ''; } catch (e) { return ''; } };
+      const sig = (g('info:Producer') + ' ' + g('info:Creator')).toLowerCase();
+      if (sig.trim()) {
+        if (/hancom|hwp|한글|한컴/.test(sig)) docKind = 'hwp';
+        else if (/microsoft|word|excel|powerpoint|office|pscript|print to pdf/.test(sig)) docKind = 'office';
+        else if (/\boz\b|oz report|forcs/.test(sig)) docKind = 'oz';
+        else if (/unidocs|ezpdf/.test(sig)) docKind = 'unidocs';
+        else if (/chrome|chromium|edge|skia|mozilla|firefox|safari|webkit/.test(sig)) docKind = 'browser';
+        else docKind = 'other';
+      }
+    }
+    return { pageCount: doc.countPages(), sizes: pageSizes(doc, activity), encrypted, docKind };
   }
 
   function dropSource(id) {
@@ -933,11 +945,17 @@ export function createEngine(mupdf) {
     const apply = results => {
       const { page, box, p, scan, budget } = current;
       const opt = spec.options;
-      const recog = scanOcrChoice(results);
+      // 사람이 정한 기울기(opt.angle, 시계 방향이 +)가 있으면 자동 방향·기울기 대신 그 각도로 돌린다
+      const manual = Number.isFinite(opt.angle) ? opt.angle : null;
+      const recog = manual == null ? scanOcrChoice(results) : { rotation: 0, angle: null };
       const base = p.rot || 0;
-      const turn = base + (opt.orient ? recog.rotation : 0);
-      const angle = opt.deskew ? scanDeskew(mupdf, page, box, turn, scan.scale, recog.angle) : 0;
+      const turn = base + (opt.orient && manual == null ? recog.rotation : 0);
+      const angle = manual != null ? -manual : opt.deskew ? scanDeskew(mupdf, page, box, turn, scan.scale, recog.angle) : 0;
       const [w, h] = scanExtent(box, base);
+      // 확대(1~1.5): 쪽 크기는 그대로, 안의 그림만 키워 돌린 뒤 생긴 빈 모서리를 밖으로 밀어낸다
+      const zoom = Number.isFinite(opt.zoom) && opt.zoom > 1 ? Math.min(opt.zoom, 2) : 1;
+      const tn = opt.tone;
+      const tone = !!tn && !!(tn.white || tn.bright || tn.contrast || (tn.color && tn.color !== 'keep'));
       const result = { changed: false, resetOcr: false };
       try {
         if (opt.blank && !spec.preview) {
@@ -947,17 +965,43 @@ export function createEngine(mupdf) {
                 && scanIsBlank(pixmap)) result.blank = pixmap.asPNG();
           } finally { pixmap.destroy(); }
         }
-        if (turn === base && !angle && !opt.sharp && !spec.preview) return result;
+        if (turn === base && !angle && zoom === 1 && !opt.sharp && !tone && !spec.preview) return result;
+        // 기울기만 돌리면 원본 그림을 다시 그리지 않고 돌려 놓기만 한다(화질·용량 그대로, 빈 모서리는 흰색)
+        if (!spec.preview && turn === base && (angle || zoom !== 1) && !opt.sharp && !tone) {
+          const [doc, idx] = current.copy ? [current.copy, 0] : [docs.get(p.src).doc, p.idx];
+          const { form, T } = pageForm(output, doc, idx);
+          const [l, t, r, b] = box;
+          const place = Matrix.concat(Matrix.concat(Matrix.concat(Matrix.concat(Matrix.translate(-(l + r) / 2, -(t + b) / 2),
+            Matrix.rotate(turn - angle)), Matrix.scale(zoom, zoom)), Matrix.translate(w / 2, h / 2)), [1, 0, 0, -1, 0, h]);
+          const at = ([x, y]) => [place[0] * x + place[2] * y + place[4], place[1] * x + place[3] * y + place[5]];
+          const clip = [[l, t], [r, t], [r, b], [l, b]].map(at).map(([x, y], i) => `${num(x)} ${num(y)} ${i ? 'l' : 'm'}`).join(' ');
+          const resources = output.newDictionary(), xobjects = output.newDictionary();
+          xobjects.put('Pg', form);
+          resources.put('XObject', xobjects);
+          const ops = `q 1 g 0 0 ${num(w)} ${num(h)} re f Q\nq ${clip} h W n\nq ${mstr(Matrix.concat(T, place))} cm /Pg Do Q Q`;
+          const pageObject = output.addPage([0, 0, w, h], 0, resources, ops);
+          try { output.insertPage(-1, pageObject); }
+          finally { pageObject.destroy(); resources.destroy(); xobjects.destroy(); }
+          changed.push(p.id);
+          result.changed = true;
+          result.resetOcr = !!p.hadOcr;
+          return result;
+        }
         const scale = spec.preview ? Math.min(scan.scale, 1800 / Math.max(w, h)) : scan.scale;
-        const pixmap = scanRaster(mupdf, page, box, turn, angle, w, h, scale);
+        const pixmap = scanRaster(mupdf, page, box, turn, angle, w, h, scale, manual == null, zoom);
+        let gray = null;
         try {
           if (opt.sharp) sharpenScan(pixmap, opt.strength);
+          if (tone) toneScan(pixmap, tn);
           if (spec.preview) result.preview = pixmap.asPNG();
           else {
-            const jpg = scanJpeg(pixmap, budget);
+            // 회색·흑백으로 바꾸면 한 채널 그림으로 저장해 용량을 줄인다
+            gray = tone && tn.color && tn.color !== 'keep' ? pixmap.convertToColorSpace(GRAY, false) : null;
+            const pic = gray || pixmap;
+            const jpg = scanJpeg(pic, budget);
             const image = output.addRawStream(jpg, {
               Type: output.newName('XObject'), Subtype: output.newName('Image'), Filter: output.newName('DCTDecode'),
-              Width: pixmap.getWidth(), Height: pixmap.getHeight(), ColorSpace: output.newName('DeviceRGB'), BitsPerComponent: 8
+              Width: pic.getWidth(), Height: pic.getHeight(), ColorSpace: output.newName(gray ? 'DeviceGray' : 'DeviceRGB'), BitsPerComponent: 8
             });
             const resources = output.newDictionary();
             const xobjects = output.newDictionary();
@@ -970,7 +1014,7 @@ export function createEngine(mupdf) {
             result.changed = true;
             result.resetOcr = scan.hidden || !!p.hadOcr;
           }
-        } finally { pixmap.destroy(); }
+        } finally { gray?.destroy(); pixmap.destroy(); }
         return result;
       } finally { release(); }
     };
@@ -1343,12 +1387,19 @@ export function createEngine(mupdf) {
         let hasMaskText = false;
         for (const mk of maskMarks) {
           const full = !positioned && mk.fullRects;
-          const replacement = !full && mk.shape === 'text' && mk.replacement?.length ? mk.replacement : null;
+          const replacement = positioned && mk.shape === 'text' && mk.replacement?.length ? mk.replacement : null;
           const color = (replacement ? (mk.bg || [1, 1, 1]) : (mk.color || BLACK)).map(num).join(' ');
-          let rects = '';
-          for (const r of full || mk.rects) {
+          const rawRects = full || mk.rects;
+          const redactRects = positioned ? mk.rects : rawRects.map(r => {
+            const pad = Math.min(2.5, Math.max(1.5, Math.min(r[2] - r[0], r[3] - r[1]) * 0.15));
+            return [r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad];
+          });
+          for (const r of redactRects) {
             const a = page.createAnnotation('Redact');
             try { a.setRect(r); a.update(); } finally { a.destroy(); }
+          }
+          let rects = '';
+          for (const r of positioned ? mk.rects : rawRects) {
             rects += mstr([r[0], r[1], r[2] - r[0], r[3] - r[1]]) + ' re\n';
           }
           if (rects) masks += color + ' rg\n' + rects + 'f\n';
@@ -2516,7 +2567,7 @@ export function createEngine(mupdf) {
           }
           const result = finishSave(doc, spec, false, progress, true);
           progress(1);
-          return result;
+          return { ...result, incremental: true };
         }
       } finally {
         doc.destroy();
@@ -2528,7 +2579,7 @@ export function createEngine(mupdf) {
       composed = compose(docs, spec, progress);
       const result = finishSave(composed.doc, spec, composed.created, progress);
       progress(1);
-      return result;
+      return { ...result, incremental: false };
     } finally { destroyDocs(docs, composed?.created ? composed.doc : null); }
   }
 

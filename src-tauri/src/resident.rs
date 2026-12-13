@@ -123,6 +123,19 @@ impl Signals {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HiddenAction {
+    None,
+    Reduce,
+    Release(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Target {
+    Main,
+    Finder,
+}
+
 struct Hidden {
     since: Instant,
     reduce_at: Option<Instant>,
@@ -131,6 +144,92 @@ struct Hidden {
     request: Option<u64>,
     pressure_since: Option<(Grade, Instant)>,
     next_review: Instant,
+}
+
+impl Hidden {
+    fn new(now: Instant, target: Stage, resident: &Resident) -> Self {
+        Self {
+            since: now,
+            reduce_at: (target == Stage::R1).then(|| now + resident.duration(HIDDEN_REDUCE)),
+            stage: Stage::R1,
+            target,
+            request: None,
+            pressure_since: None,
+            next_review: now + resident.duration(IDLE_REDUCE),
+        }
+    }
+
+    fn next_due(&self, resident: &Resident) -> Instant {
+        let mut next = self.since + resident.duration(IDLE_LIMIT);
+        if let Some(at) = self.reduce_at {
+            next = next.min(at);
+        }
+        next = next.min(self.next_review);
+        if let Some((grade, since)) = self.pressure_since {
+            next = next.min(
+                since
+                    + resident.duration(if grade == Grade::B {
+                        IDLE_EXIT_B
+                    } else {
+                        IDLE_EXIT_C
+                    }),
+            );
+        }
+        next
+    }
+
+    fn evaluate(&mut self, now: Instant, grade: Grade, resident: &Resident) -> HiddenAction {
+        let idle_at = self.since + resident.duration(IDLE_REDUCE);
+        if grade == Grade::D {
+            return HiddenAction::Release("critical");
+        }
+        if now >= self.since + resident.duration(IDLE_LIMIT) {
+            return HiddenAction::Release("idle-limit");
+        }
+        if now >= idle_at {
+            self.reduce_at = None;
+            self.target = Stage::R3;
+            if now >= self.next_review {
+                self.next_review = now + resident.duration(IDLE_REVIEW);
+            }
+            match grade {
+                Grade::B | Grade::C => {
+                    let since = self
+                        .pressure_since
+                        .filter(|&(last, _)| last == grade)
+                        .map_or(now, |(_, since)| since);
+                    self.pressure_since = Some((grade, since));
+                    let wait = if grade == Grade::B {
+                        IDLE_EXIT_B
+                    } else {
+                        IDLE_EXIT_C
+                    };
+                    if now >= since + resident.duration(wait) {
+                        return HiddenAction::Release(if grade == Grade::B {
+                            "idle-B"
+                        } else {
+                            "idle-C"
+                        });
+                    }
+                }
+                _ => {
+                    self.pressure_since = None;
+                }
+            }
+        } else if self.reduce_at.is_some_and(|at| now >= at) {
+            self.reduce_at = None;
+            self.target = if grade == Grade::A {
+                Stage::R2
+            } else {
+                Stage::R3
+            };
+        }
+        if self.request.is_none() && self.stage < self.target {
+            HiddenAction::Reduce
+        } else {
+            HiddenAction::None
+        }
+    }
 }
 
 struct Policy {
@@ -142,6 +241,9 @@ struct Policy {
     next_preload: Instant,
     wake_until: Option<Instant>,
     hidden: Option<Hidden>,
+    finder_enabled: bool,
+    finder_visible: bool,
+    finder_hidden: Option<Hidden>,
     activation: u64,
     next_request: u64,
     after_install: bool,
@@ -149,6 +251,13 @@ struct Policy {
 }
 
 impl Policy {
+    fn should_run_loop(&self) -> bool {
+        self.mode != Mode::S0 || self.finder_enabled || self.finder_hidden.is_some()
+    }
+
+    fn any_visible(&self) -> bool {
+        self.mode == Mode::S2 || self.finder_visible
+    }
     fn measure_grade(&mut self, now: Instant, measured: Grade, scale: f64) {
         let Some(current) = self.grade else {
             self.grade = Some(measured);
@@ -243,6 +352,9 @@ impl Resident {
                 next_preload: started + scaled(LOGON_GRACE, scale),
                 wake_until: None,
                 hidden: None,
+                finder_enabled: false,
+                finder_visible: false,
+                finder_hidden: None,
                 activation: 0,
                 next_request: 0,
                 after_install,
@@ -309,32 +421,36 @@ impl Resident {
         match policy.mode {
             Mode::S1 => next = next.min(policy.next_preload),
             Mode::S3 => {
-                let hidden = policy.hidden.as_ref().unwrap();
-                next = next.min(hidden.since + self.duration(IDLE_LIMIT));
-                if let Some(at) = hidden.reduce_at {
-                    next = next.min(at);
-                }
-                next = next.min(hidden.next_review);
-                if let Some((grade, since)) = hidden.pressure_since {
-                    next = next.min(
-                        since
-                            + self.duration(if grade == Grade::B {
-                                IDLE_EXIT_B
-                            } else {
-                                IDLE_EXIT_C
-                            }),
-                    );
+                if let Some(hidden) = policy.hidden.as_ref() {
+                    next = next.min(hidden.next_due(self));
                 }
             }
             _ => {}
+        }
+        if let Some(fhidden) = policy.finder_hidden.as_ref() {
+            next = next.min(fhidden.next_due(self));
         }
         next
     }
 }
 
+fn memory_limit_for(grade: Option<Grade>) -> u8 {
+    match grade {
+        Some(Grade::D) => 2,
+        Some(Grade::C) => 1,
+        _ => 0,
+    }
+}
+
 pub fn start(app: &AppHandle, state: &Arc<AppState>, background: bool) {
     let resident = &state.residency;
-    if background || state.residency.policy.lock().unwrap().mode != Mode::S0 {
+    let finder_enabled = crate::finder::is_enabled(app);
+    {
+        let mut policy = resident.policy.lock().unwrap();
+        policy.finder_enabled = finder_enabled;
+    }
+    let mut initial_grade = None;
+    if background || resident.policy.lock().unwrap().should_run_loop() {
         let now = Instant::now();
         let mut policy = resident.policy.lock().unwrap();
         if background {
@@ -371,6 +487,7 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, background: bool) {
         }
         if policy.signals.grade() >= Grade::C {
             policy.grade = Some(policy.signals.grade());
+            initial_grade = policy.grade;
             resident.record(
                 &policy,
                 if policy.signals.low_memory {
@@ -381,6 +498,9 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, background: bool) {
             );
         }
     }
+    if initial_grade.is_some() {
+        crate::finder::apply_memory_grade(app, memory_limit_for(initial_grade));
+    }
     platform::watch(app);
     let app = app.clone();
     let state = Arc::clone(state);
@@ -389,7 +509,7 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, background: bool) {
         loop {
             let due = {
                 let policy = resident.policy.lock().unwrap();
-                (policy.mode != Mode::S0).then(|| resident.next_due(&policy))
+                policy.should_run_loop().then(|| resident.next_due(&policy))
             };
             let Some(due) = due else {
                 resident.wake.notified().await;
@@ -425,6 +545,8 @@ fn tick(app: &AppHandle) -> bool {
         return true;
     }
     policy.wake_until = None;
+    let mut grade_changed = false;
+    let mut new_grade = policy.grade;
     if now >= policy.next_sample {
         let waiting = policy.mode == Mode::S1;
         let previous = policy.grade;
@@ -443,6 +565,8 @@ fn tick(app: &AppHandle) -> bool {
             policy.measure_grade(now, measured, resident.scale);
         }
         if policy.grade != previous {
+            grade_changed = true;
+            new_grade = policy.grade;
             resident.record(
                 &policy,
                 if policy.signals.low_memory {
@@ -455,7 +579,9 @@ fn tick(app: &AppHandle) -> bool {
                 visible_pressure(app, &state, policy.grade);
             }
         }
-        let interval = if policy.mode == Mode::S3 && policy.grade == Some(Grade::C) {
+        let interval = if (policy.mode == Mode::S3 || policy.finder_hidden.is_some())
+            && policy.grade == Some(Grade::C)
+        {
             SAMPLE_HIDDEN_C
         } else {
             SAMPLE_NORMAL
@@ -472,6 +598,9 @@ fn tick(app: &AppHandle) -> bool {
     }
 
     let grade = policy.grade.unwrap_or_else(|| policy.signals.grade());
+    let mut main_release: Option<&'static str> = None;
+    let mut main_preload: Option<Stage> = None;
+    let mut main_reduce = false;
     match policy.mode {
         Mode::S1 => {
             let after_install = policy.after_install;
@@ -479,100 +608,85 @@ fn tick(app: &AppHandle) -> bool {
                 Some("critical")
             } else if !after_install && (!enabled(&state) || !policy.recent || grade == Grade::C) {
                 Some("skip-logon")
+            } else if !crate::finder::pdf_enabled(app) {
+                Some("pdf-off")
             } else {
                 None
             };
             if let Some(reason) = reason {
-                drop(policy);
-                quit(app, reason);
-                return false;
-            }
-            // Inspect the rolling CPU average at the two-minute mark and at each logon retry.
-            if now >= policy.next_preload {
+                main_release = Some(reason);
+            } else if now >= policy.next_preload {
+                // Inspect the rolling CPU average at the two-minute mark and at each logon retry.
                 if after_install || (grade == Grade::A && policy.signals.can_preload()) {
-                    let target = if grade == Grade::A {
+                    main_preload = Some(if grade == Grade::A {
                         Stage::R2
                     } else {
                         Stage::R3
-                    };
-                    drop(policy);
-                    if let Ok(win) = crate::create_main_window(app, &state) {
-                        enter_hidden(&win, &state, target, "preload");
-                        return true;
+                    });
+                } else {
+                    let limit = resident.started + resident.duration(LOGON_LIMIT);
+                    if now >= limit {
+                        main_release = Some("logon-timeout");
+                    } else {
+                        let retry = resident.duration(LOGON_RETRY);
+                        let elapsed = now.saturating_duration_since(resident.started);
+                        let retry_number =
+                            (elapsed.as_secs_f64() / retry.as_secs_f64()).floor() as u32 + 1;
+                        policy.next_preload = (resident.started + retry * retry_number).min(limit);
                     }
-                    quit(app, "window-error");
-                    return false;
                 }
-                let limit = resident.started + resident.duration(LOGON_LIMIT);
-                if now >= limit {
-                    drop(policy);
-                    quit(app, "logon-timeout");
-                    return false;
-                }
-                let retry = resident.duration(LOGON_RETRY);
-                let elapsed = now.saturating_duration_since(resident.started);
-                let retry_number = (elapsed.as_secs_f64() / retry.as_secs_f64()).floor() as u32 + 1;
-                policy.next_preload = (resident.started + retry * retry_number).min(limit);
             }
             policy.next_sample = policy.next_sample.min(policy.next_preload);
         }
         Mode::S3 => {
-            let hidden = policy.hidden.as_mut().unwrap();
-            let idle_at = hidden.since + resident.duration(IDLE_REDUCE);
-            let reason = if grade == Grade::D {
-                Some("critical")
-            } else if now >= hidden.since + resident.duration(IDLE_LIMIT) {
-                Some("idle-limit")
-            } else if now >= idle_at {
-                hidden.reduce_at = None;
-                hidden.target = Stage::R3;
-                if now >= hidden.next_review {
-                    hidden.next_review = now + resident.duration(IDLE_REVIEW);
+            if let Some(hidden) = policy.hidden.as_mut() {
+                match hidden.evaluate(now, grade, resident) {
+                    HiddenAction::Release(reason) => main_release = Some(reason),
+                    HiddenAction::Reduce => main_reduce = true,
+                    HiddenAction::None => {}
                 }
-                match grade {
-                    Grade::B | Grade::C => {
-                        let since = hidden
-                            .pressure_since
-                            .filter(|&(last, _)| last == grade)
-                            .map_or(now, |(_, since)| since);
-                        hidden.pressure_since = Some((grade, since));
-                        let wait = if grade == Grade::B {
-                            IDLE_EXIT_B
-                        } else {
-                            IDLE_EXIT_C
-                        };
-                        (now >= since + resident.duration(wait)).then_some(if grade == Grade::B {
-                            "idle-B"
-                        } else {
-                            "idle-C"
-                        })
-                    }
-                    _ => {
-                        hidden.pressure_since = None;
-                        None
-                    }
-                }
-            } else {
-                if hidden.reduce_at.is_some_and(|at| now >= at) {
-                    hidden.reduce_at = None;
-                    hidden.target = if grade == Grade::A {
-                        Stage::R2
-                    } else {
-                        Stage::R3
-                    };
-                }
-                None
-            };
-            drop(policy);
-            if let Some(reason) = reason {
-                quit(app, reason);
-                return false;
-            }
-            if let Some(win) = app.get_webview_window("main") {
-                request_reduction(&win, &state);
             }
         }
         _ => {}
+    }
+    let finder_action = policy
+        .finder_hidden
+        .as_mut()
+        .map_or(HiddenAction::None, |hidden| {
+            hidden.evaluate(now, grade, resident)
+        });
+    drop(policy);
+
+    if grade_changed {
+        crate::finder::apply_memory_grade(app, memory_limit_for(new_grade));
+    }
+
+    if let Some(reason) = main_release {
+        if !quit(app, reason) {
+            return false;
+        }
+    } else if let Some(target) = main_preload {
+        if let Ok(win) = crate::create_main_window(app, &state) {
+            enter_hidden(&win, &state, target, "preload");
+        } else if !quit(app, "window-error") {
+            return false;
+        }
+    } else if main_reduce {
+        if let Some(win) = app.get_webview_window("main") {
+            request_reduction(&win, &state);
+        }
+    }
+
+    match finder_action {
+        HiddenAction::Release(reason) => {
+            release_finder(app, &format!("finder-{reason}"));
+        }
+        HiddenAction::Reduce => {
+            if let Some(win) = app.get_webview_window(crate::finder::LABEL) {
+                request_finder_reduction(&win, &state);
+            }
+        }
+        HiddenAction::None => {}
     }
     true
 }
@@ -599,8 +713,84 @@ pub fn opened(state: &AppState) {
         state.residency.record(&policy, "open");
     }
     drop(policy);
+    platform::restore_process();
     state.residency.wake.notify_one();
     used(state);
+}
+
+pub fn finder_opened(state: &AppState) {
+    {
+        let mut policy = state.residency.policy.lock().unwrap();
+        policy.finder_visible = true;
+        policy.finder_hidden = None;
+        state.residency.record(&policy, "finder-open");
+    }
+    platform::restore_process();
+    state.residency.wake.notify_one();
+}
+
+pub fn hide_finder(win: &WebviewWindow, state: &AppState) {
+    let (release_reason, throttle_proc) = {
+        let mut policy = state.residency.policy.lock().unwrap();
+        if !enabled(state) {
+            (Some("finder-close-disabled"), false)
+        } else if policy.grade == Some(Grade::D) || platform::low_now() {
+            (Some("finder-close-critical"), false)
+        } else {
+            policy.finder_visible = false;
+            let now = Instant::now();
+            policy.finder_hidden = Some(Hidden::new(now, Stage::R1, &state.residency));
+            if policy.grade == Some(Grade::C) {
+                policy.next_sample = policy
+                    .next_sample
+                    .min(now + state.residency.duration(SAMPLE_HIDDEN_C));
+            }
+            state.residency.record(&policy, "finder-close");
+            (None, !policy.any_visible())
+        }
+    };
+    if let Some(reason) = release_reason {
+        release_finder(win.app_handle(), reason);
+        return;
+    }
+    let _ = win.hide();
+    platform::lighten(win, throttle_proc);
+    request_finder_reduction(win, state);
+    state.residency.wake.notify_one();
+}
+
+pub fn restore_finder(
+    win: &WebviewWindow,
+    state: &AppState,
+    show: impl FnOnce(WebviewWindow) + Send + 'static,
+) {
+    let stage = {
+        let mut policy = state.residency.policy.lock().unwrap();
+        let stage = policy.finder_hidden.take().map(|h| h.stage);
+        policy.finder_visible = true;
+        state.residency.record(&policy, "finder-restore");
+        stage
+    };
+    state.residency.wake.notify_one();
+    if let Some(stage) = stage {
+        platform::restore(win, stage, show);
+    } else {
+        platform::restore_process();
+        show(win.clone());
+    }
+}
+
+fn release_finder(app: &AppHandle, reason: &str) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        let mut policy = state.residency.policy.lock().unwrap();
+        policy.finder_visible = false;
+        policy.finder_hidden = None;
+        state.residency.record(&policy, reason);
+    }
+    if let Some(fstate) = app.try_state::<crate::finder::commands::AppState>() {
+        fstate.preview_cache.clear();
+    }
+    crate::finder::window::destroy_window_for_release(app);
 }
 
 pub fn close_requested(win: &WebviewWindow, state: &AppState) {
@@ -612,10 +802,26 @@ pub fn close_requested(win: &WebviewWindow, state: &AppState) {
     }
 }
 
+pub fn record_show_memory(state: &AppState) {
+    let mem = platform::private_memory();
+    let key = format!("mem.show.{}", crate::telemetry::bucket_mem_mb(mem));
+    state.native_telemetry.record(&state.data_dir, &[], &[(&key, 1)], false);
+}
+
 pub fn hide(win: &WebviewWindow, state: &AppState, activation: u64) -> bool {
-    let policy = state.residency.policy.lock().unwrap();
-    if policy.mode != Mode::S2 || !enabled(state) || policy.activation != activation {
+    let mut policy = state.residency.policy.lock().unwrap();
+    if !enabled(state) || policy.activation != activation {
         return false;
+    }
+    // 창이 보이는데 상태가 「보임(S2)」이 아니면(opened()를 거치지 않고 창이 보인 경우) 바로잡고 숨긴다.
+    // 예전에는 여기서 조용히 거절해 닫기(X)가 먹히지 않았다.
+    if policy.mode != Mode::S2 {
+        if !win.is_visible().unwrap_or(false) {
+            return false;
+        }
+        policy.mode = Mode::S2;
+        policy.hidden = None;
+        state.residency.record(&policy, "close-fix");
     }
     let critical = policy.grade == Some(Grade::D) || platform::low_now();
     drop(policy);
@@ -627,6 +833,9 @@ pub fn hide(win: &WebviewWindow, state: &AppState, activation: u64) -> bool {
     if win.hide().is_err() {
         return false;
     }
+    let mem = platform::private_memory();
+    let mem_key = format!("mem.hide.{}", crate::telemetry::bucket_mem_mb(mem));
+    state.native_telemetry.record(&state.data_dir, &[], &[(&mem_key, 1)], false);
     enter_hidden(win, state, Stage::R1, "close");
     true
 }
@@ -635,26 +844,19 @@ fn enter_hidden(win: &WebviewWindow, state: &AppState, target: Stage, reason: &s
     let resident = &state.residency;
     let now = Instant::now();
     state.start_hidden.store(true, Ordering::SeqCst);
-    platform::lighten(win);
-    {
+    let throttle_proc = {
         let mut policy = resident.policy.lock().unwrap();
         policy.mode = Mode::S3;
-        policy.hidden = Some(Hidden {
-            since: now,
-            reduce_at: (target == Stage::R1).then(|| now + resident.duration(HIDDEN_REDUCE)),
-            stage: Stage::R1,
-            target,
-            request: None,
-            pressure_since: None,
-            next_review: now + resident.duration(IDLE_REDUCE),
-        });
+        policy.hidden = Some(Hidden::new(now, target, resident));
         if policy.grade == Some(Grade::C) {
             policy.next_sample = policy
                 .next_sample
                 .min(now + resident.duration(SAMPLE_HIDDEN_C));
         }
         resident.record(&policy, reason);
-    }
+        !policy.any_visible()
+    };
+    platform::lighten(win, throttle_proc);
     crate::boot::show_tray(win.app_handle());
     request_reduction(win, state);
     resident.wake.notify_one();
@@ -662,6 +864,7 @@ fn enter_hidden(win: &WebviewWindow, state: &AppState, target: Stage, reason: &s
 
 fn visible_pressure(app: &AppHandle, state: &AppState, grade: Option<Grade>) {
     if state.renderer_ready.load(Ordering::SeqCst) && matches!(grade, Some(Grade::C | Grade::D)) {
+        state.native_telemetry.record(&state.data_dir, &[("mem.pressure", 1)], &[], false);
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.emit("app:resident-pressure", grade == Some(Grade::D));
         }
@@ -670,23 +873,38 @@ fn visible_pressure(app: &AppHandle, state: &AppState, grade: Option<Grade>) {
 
 fn low_memory(app: &AppHandle) {
     let state = app.state::<Arc<AppState>>();
-    let mut policy = state.residency.policy.lock().unwrap();
-    if policy.mode == Mode::S0 {
-        return;
-    }
-    let previous = policy.grade;
-    policy.grade = Some(Grade::D);
-    policy.candidate = None;
-    if previous != policy.grade {
-        state.residency.record(&policy, "low-memory");
-    }
-    if policy.mode == Mode::S2 {
-        if previous != policy.grade {
-            visible_pressure(app, &state, policy.grade);
+    state.native_telemetry.record(&state.data_dir, &[("mem.pressure", 1)], &[], false);
+    let (main_action, finder_release) = {
+        let mut policy = state.residency.policy.lock().unwrap();
+        if !policy.should_run_loop() {
+            return;
         }
-    } else if matches!(policy.mode, Mode::S1 | Mode::S3) {
-        drop(policy);
-        quit(app, "low-memory");
+        let previous = policy.grade;
+        policy.grade = Some(Grade::D);
+        policy.candidate = None;
+        if previous != policy.grade {
+            state.residency.record(&policy, "low-memory");
+        }
+        let main_action = if policy.mode == Mode::S2 {
+            (previous != policy.grade).then_some(true)
+        } else if matches!(policy.mode, Mode::S1 | Mode::S3) {
+            Some(false)
+        } else {
+            None
+        };
+        let finder_release = policy.finder_hidden.is_some();
+        (main_action, finder_release)
+    };
+    if finder_release {
+        release_finder(app, "finder-low-memory");
+    }
+    crate::finder::apply_memory_grade(app, memory_limit_for(Some(Grade::D)));
+    match main_action {
+        Some(true) => visible_pressure(app, &state, Some(Grade::D)),
+        Some(false) => {
+            quit(app, "low-memory");
+        }
+        None => {}
     }
 }
 
@@ -736,6 +954,27 @@ fn request_reduction(win: &WebviewWindow, state: &AppState) {
     });
 }
 
+fn request_finder_reduction(win: &WebviewWindow, state: &AppState) {
+    let resident = &state.residency;
+    let (id, target, resume) = {
+        let mut policy = resident.policy.lock().unwrap();
+        let id = policy.next_request + 1;
+        let Some(hidden) = policy.finder_hidden.as_mut() else {
+            return;
+        };
+        if hidden.request.is_some() || hidden.stage >= hidden.target {
+            return;
+        }
+        hidden.request = Some(id);
+        let reduction = (id, hidden.target, hidden.stage >= Stage::R2);
+        policy.next_request = id;
+        reduction
+    };
+    platform::prepare_reduction(win, resume, move |win| {
+        platform::reduce(&win, Target::Finder, id, target);
+    });
+}
+
 pub fn restore(
     win: &WebviewWindow,
     state: &AppState,
@@ -750,6 +989,14 @@ pub fn restore(
         .as_ref()
         .map(|hidden| hidden.stage);
     opened(state);
+    let mem = platform::private_memory();
+    let mem_key = format!("mem.restore.{}", crate::telemetry::bucket_mem_mb(mem));
+    state.native_telemetry.record(
+        &state.data_dir,
+        &[("startup.kind.resident", 1)],
+        &[(&mem_key, 1)],
+        false,
+    );
     if let Some(stage) = hidden {
         crate::boot::hide_tray(win.app_handle());
         platform::restore(win, stage, show);
@@ -772,12 +1019,28 @@ pub fn stopped(state: &AppState, reason: &str) {
     }
 }
 
-pub fn quit(app: &AppHandle, reason: &str) {
+/// 끝내기. 사용자가 끝내기를 고른 경우(quit·tray-quit·end-session)가 아니고 Finder가 켜져 있으면,
+/// 프로그램은 남기고 팔공PDF 창만 놓아준다(색인은 계속). 돌려주는 값: 프로세스가 계속 살아 있으면 true.
+pub fn quit(app: &AppHandle, reason: &str) -> bool {
     let state = app.state::<Arc<AppState>>();
+    let explicit = matches!(reason, "quit" | "tray-quit" | "end-session");
+    if !explicit && crate::finder::is_enabled(app) {
+        stopped(&state, &format!("{reason}-release"));
+        state.allow_close.store(true, Ordering::SeqCst);
+        flush_state(&state);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.destroy();
+        }
+        state.renderer_ready.store(false, Ordering::SeqCst);
+        state.window_shown.store(false, Ordering::SeqCst);
+        state.start_hidden.store(false, Ordering::SeqCst);
+        return true;
+    }
     stopped(&state, reason);
     state.allow_close.store(true, Ordering::SeqCst);
     flush_state(&state);
     app.exit(0);
+    false
 }
 
 pub fn request_quit(app: &AppHandle) {
@@ -806,9 +1069,13 @@ pub fn resident_ready(app: AppHandle, state: State<'_, Arc<AppState>>) {
     state.renderer_ready.store(true, Ordering::SeqCst);
     if let Some(win) = app.get_webview_window("main") {
         let files = std::mem::take(&mut *state.pending_open.lock().unwrap());
+        let jump = state.pending_jump.lock().unwrap().take();
         let verbs = std::mem::take(&mut *state.pending_verbs.lock().unwrap());
         if !files.is_empty() {
             let _ = win.emit("app:open-files", files);
+        }
+        if let Some(jump) = jump {
+            let _ = win.emit("app:open-at", jump);
         }
         for verb in verbs {
             let _ = win.emit("app:verb", verb);
@@ -835,47 +1102,61 @@ pub fn resident_reduced(app: AppHandle, state: State<'_, Arc<AppState>>, request
         3 => Stage::R3,
         _ => return,
     };
-    if !current_request(&state, request) {
+    if !current_request_for(&state, Target::Main, request) {
         return;
     }
     if let Some(win) = app.get_webview_window("main") {
-        platform::reduce(&win, request, target);
+        platform::reduce(&win, Target::Main, request, target);
     }
 }
 
-fn current_request(state: &AppState, request: u64) -> bool {
-    state
-        .residency
-        .policy
-        .lock()
-        .unwrap()
-        .hidden
-        .as_ref()
-        .is_some_and(|h| h.request == Some(request))
+pub(super) fn current_request_for(state: &AppState, target: Target, request: u64) -> bool {
+    let policy = state.residency.policy.lock().unwrap();
+    let slot = match target {
+        Target::Main => policy.hidden.as_ref(),
+        Target::Finder => policy.finder_hidden.as_ref(),
+    };
+    slot.is_some_and(|h| h.request == Some(request))
 }
 
-fn reduced(win: &WebviewWindow, request: u64, stage: Stage, suspended: bool) {
+fn reduced_for(
+    win: &WebviewWindow,
+    target: Target,
+    request: u64,
+    stage: Stage,
+    suspended: bool,
+) {
     let state = win.state::<Arc<AppState>>();
     let mut policy = state.residency.policy.lock().unwrap();
-    let Some(hidden) = policy
-        .hidden
-        .as_mut()
-        .filter(|h| h.request == Some(request))
-    else {
+    let slot = match target {
+        Target::Main => policy.hidden.as_mut(),
+        Target::Finder => policy.finder_hidden.as_mut(),
+    };
+    let Some(hidden) = slot.filter(|h| h.request == Some(request)) else {
         return;
     };
     hidden.request = None;
     hidden.stage = stage;
-    state.residency.record(
-        &policy,
-        if suspended {
-            "suspended"
-        } else {
-            "suspend-unavailable"
-        },
-    );
+    if target == Target::Main {
+        state.native_telemetry.record(
+            &state.data_dir,
+            &[(if suspended { "mem.reduce.done" } else { "mem.reduce.cancel" }, 1)],
+            &[],
+            false,
+        );
+    }
+    let reason = match (target, suspended) {
+        (Target::Main, true) => "suspended",
+        (Target::Main, false) => "suspend-unavailable",
+        (Target::Finder, true) => "finder-suspended",
+        (Target::Finder, false) => "finder-suspend-unavailable",
+    };
+    state.residency.record(&policy, reason);
     drop(policy);
-    request_reduction(win, &state);
+    match target {
+        Target::Main => request_reduction(win, &state),
+        Target::Finder => request_finder_reduction(win, &state),
+    }
 }
 
 #[tauri::command]
@@ -887,6 +1168,10 @@ pub fn resident_status(state: State<'_, Arc<AppState>>) -> String {
         Mode::S2 => "사용 중",
         Mode::S3 => "숨김",
     };
+    // 메모리 수치는 화면 엔진까지 더해 커 보이므로 사용자 화면에는 상태만 (개발용 실행에서만 수치)
+    if std::env::var_os("ONPDF_DEBUG").is_none() {
+        return label.to_string();
+    }
     let memory = platform::private_memory() / MIB;
     format!("{label} · 메모리 {memory}MB")
 }
@@ -1382,14 +1667,22 @@ mod platform {
             .sum()
     }
 
-    pub fn lighten(win: &WebviewWindow) {
-        let _ = win.with_webview(|wv| unsafe {
+    pub fn lighten(win: &WebviewWindow, throttle_proc: bool) {
+        let _ = win.with_webview(move |wv| unsafe {
             let core = wv.controller().CoreWebView2().ok();
             if let Some(core) = &core {
                 crate::boot::memory_low(core, true);
             }
-            priority(&process_ids(core.as_ref()), BELOW_NORMAL_PRIORITY_CLASS);
+            if throttle_proc {
+                priority(&process_ids(core.as_ref()), BELOW_NORMAL_PRIORITY_CLASS);
+            }
         });
+    }
+
+    pub fn restore_process() {
+        let ids = process_ids(None);
+        eco(&ids, false);
+        priority(&ids, NORMAL_PRIORITY_CLASS);
     }
 
     pub fn prepare_reduction(
@@ -1414,21 +1707,32 @@ mod platform {
         });
     }
 
-    fn finish(win: &WebviewWindow, request: u64, stage: Stage, ids: &[u32], suspended: bool) {
-        if !current_request(&win.state::<Arc<AppState>>(), request) {
+    fn finish(
+        win: &WebviewWindow,
+        target: Target,
+        request: u64,
+        stage: Stage,
+        ids: &[u32],
+        suspended: bool,
+    ) {
+        let state = win.state::<Arc<AppState>>();
+        if !current_request_for(&state, target, request) {
             return;
         }
-        eco(ids, true);
-        if stage == Stage::R3 {
-            trim(ids);
+        let throttle_proc = !state.residency.policy.lock().unwrap().any_visible();
+        if throttle_proc {
+            eco(ids, true);
+            if stage == Stage::R3 {
+                trim(ids);
+            }
         }
-        reduced(win, request, stage, suspended);
+        reduced_for(win, target, request, stage, suspended);
     }
 
-    pub fn reduce(win: &WebviewWindow, request: u64, stage: Stage) {
+    pub fn reduce(win: &WebviewWindow, target: Target, request: u64, stage: Stage) {
         let window = win.clone();
         let _ = win.with_webview(move |wv| unsafe {
-            if !current_request(&window.state::<Arc<AppState>>(), request) {
+            if !current_request_for(&window.state::<Arc<AppState>>(), target, request) {
                 return;
             }
             let core = wv.controller().CoreWebView2().ok();
@@ -1439,6 +1743,7 @@ mod platform {
             let handler = TrySuspendCompletedHandler::create(Box::new(move |result, success| {
                 finish(
                     &callback_window,
+                    target,
                     request,
                     stage,
                     &callback_ids,
@@ -1450,7 +1755,7 @@ mod platform {
                 .and_then(|core| core.cast::<ICoreWebView2_3>().ok())
                 .is_some_and(|core| core.TrySuspend(&handler).is_ok())
             {
-                finish(&window, request, stage, &ids, false);
+                finish(&window, target, request, stage, &ids, false);
             }
         });
     }
@@ -1499,14 +1804,115 @@ mod platform {
     pub fn private_memory() -> u64 {
         0
     }
-    pub fn lighten(_: &WebviewWindow) {}
+    pub fn lighten(_: &WebviewWindow, _: bool) {}
+    pub fn restore_process() {}
     pub fn prepare_reduction(win: &WebviewWindow, _: bool, send: impl FnOnce(WebviewWindow)) {
         send(win.clone());
     }
-    pub fn reduce(win: &WebviewWindow, request: u64, stage: Stage) {
-        reduced(win, request, stage, false);
+    pub fn reduce(win: &WebviewWindow, target: Target, request: u64, stage: Stage) {
+        reduced_for(win, target, request, stage, false);
     }
     pub fn restore(win: &WebviewWindow, _: Stage, show: impl FnOnce(WebviewWindow)) {
         show(win.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_resident(start: Instant) -> Resident {
+        Resident::new(
+            start,
+            Path::new("."),
+            &serde_json::json!({}),
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn signals_grade_matches_memory_thresholds() {
+        let a = Signals {
+            memory: Some((6 * 1024 * MIB, 16 * 1024 * MIB)),
+            commit: Some((4 * 1024 * MIB, 16 * 1024 * MIB)),
+            pages_per_sec: Some(10.0),
+            ..Signals::default()
+        };
+        assert_eq!(a.grade(), Grade::A);
+
+        let b = Signals {
+            memory: Some((4 * 1024 * MIB, 16 * 1024 * MIB)),
+            commit: Some((4 * 1024 * MIB, 16 * 1024 * MIB)),
+            pages_per_sec: Some(10.0),
+            ..Signals::default()
+        };
+        assert_eq!(b.grade(), Grade::B);
+
+        let c = Signals {
+            memory: Some((1024 * MIB, 16 * 1024 * MIB)),
+            commit: Some((4 * 1024 * MIB, 16 * 1024 * MIB)),
+            pages_per_sec: Some(10.0),
+            ..Signals::default()
+        };
+        assert_eq!(c.grade(), Grade::C);
+
+        let d = Signals {
+            memory: Some((200 * MIB, 16 * 1024 * MIB)),
+            commit: Some((4 * 1024 * MIB, 16 * 1024 * MIB)),
+            pages_per_sec: Some(10.0),
+            ..Signals::default()
+        };
+        assert_eq!(d.grade(), Grade::D);
+    }
+
+    #[test]
+    fn hidden_evaluate_reduces_and_releases_on_grade_and_idle() {
+        let t0 = Instant::now();
+        let res = test_resident(t0);
+        let mut h = Hidden::new(t0, Stage::R1, &res);
+
+        // Before HIDDEN_REDUCE, stays None
+        assert_eq!(h.evaluate(t0 + Duration::from_secs(10), Grade::A, &res), HiddenAction::None);
+
+        // After HIDDEN_REDUCE (60s), requests R2 under Grade::A
+        assert_eq!(h.evaluate(t0 + Duration::from_secs(60), Grade::A, &res), HiddenAction::Reduce);
+        assert_eq!(h.target, Stage::R2);
+        h.stage = Stage::R2;
+
+        // Grade::D triggers immediate release
+        assert_eq!(
+            h.evaluate(t0 + Duration::from_secs(65), Grade::D, &res),
+            HiddenAction::Release("critical")
+        );
+
+        // Under idle pressure Grade::C after IDLE_REDUCE (1200s) -> releases after IDLE_EXIT_C (60s)
+        let mut h2 = Hidden::new(t0, Stage::R1, &res);
+        assert_eq!(
+            h2.evaluate(t0 + Duration::from_secs(IDLE_REDUCE), Grade::C, &res),
+            HiddenAction::Reduce
+        );
+        assert_eq!(h2.target, Stage::R3);
+        h2.stage = Stage::R3;
+        assert_eq!(
+            h2.evaluate(t0 + Duration::from_secs(IDLE_REDUCE + IDLE_EXIT_C), Grade::C, &res),
+            HiddenAction::Release("idle-C")
+        );
+
+        // Exceeding IDLE_LIMIT releases even under Grade::A
+        let mut h3 = Hidden::new(t0, Stage::R1, &res);
+        assert_eq!(
+            h3.evaluate(t0 + Duration::from_secs(IDLE_LIMIT), Grade::A, &res),
+            HiddenAction::Release("idle-limit")
+        );
+    }
+
+    #[test]
+    fn memory_limit_for_maps_grades() {
+        assert_eq!(memory_limit_for(None), 0);
+        assert_eq!(memory_limit_for(Some(Grade::A)), 0);
+        assert_eq!(memory_limit_for(Some(Grade::B)), 0);
+        assert_eq!(memory_limit_for(Some(Grade::C)), 1);
+        assert_eq!(memory_limit_for(Some(Grade::D)), 2);
     }
 }

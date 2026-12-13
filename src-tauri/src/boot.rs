@@ -67,11 +67,14 @@ pub fn has_flag(argv: &[String], flag: &str) -> bool {
 
 // ───────────── 본창 보이기·숨기기 ─────────────
 
-pub fn reveal_files(app: &AppHandle, files: Vec<String>) {
+pub fn reveal_files(app: &AppHandle, files: Vec<String>, jump: Option<crate::state::OpenJump>) {
     let state = app.state::<Arc<AppState>>();
     crate::files::select_files(&state, files.iter().map(String::as_str));
     let Some(win) = app.get_webview_window("main") else {
         state.pending_open.lock().unwrap().extend(files);
+        if let Some(jump) = jump {
+            *state.pending_jump.lock().unwrap() = Some(jump);
+        }
         state.start_hidden.store(false, Ordering::SeqCst);
         crate::resident::opened(&state);
         if crate::create_main_window(app, &state).is_err() {
@@ -99,11 +102,18 @@ pub fn reveal_files(app: &AppHandle, files: Vec<String>) {
                 shared.pending_open.lock().unwrap().extend(files);
             }
         }
+        if let Some(jump) = jump {
+            if shared.renderer_ready.load(Ordering::SeqCst) {
+                let _ = win.emit("app:open-at", jump);
+            } else {
+                *shared.pending_jump.lock().unwrap() = Some(jump);
+            }
+        }
     });
 }
 
 pub fn reveal(app: &AppHandle) {
-    reveal_files(app, Vec::new());
+    reveal_files(app, Vec::new(), None);
 }
 
 pub fn show_tray(app: &AppHandle) {
@@ -115,7 +125,24 @@ pub fn show_tray(app: &AppHandle) {
 }
 
 pub fn hide_tray(app: &AppHandle) {
+    // Finder가 켜져 있으면 트레이는 늘 둔다
+    if crate::finder::is_enabled(app) {
+        return;
+    }
     let _ = app.remove_tray_by_id("main");
+}
+
+/// 구성 요소 변경 시 트레이 아이콘과 메뉴를 현재 상태에 맞게 다시 만든다.
+pub fn refresh_tray(app: &AppHandle) {
+    let _ = app.remove_tray_by_id("main");
+    *TRAY_PAUSE.lock().unwrap() = None;
+    let finder_on = crate::finder::is_enabled(app);
+    let resident_on = app
+        .try_state::<Arc<crate::state::AppState>>()
+        .is_some_and(|s| crate::resident::enabled(&s));
+    if finder_on || resident_on {
+        show_tray(app);
+    }
 }
 
 pub fn hwnd_of(win: &WebviewWindow) -> Option<isize> {
@@ -152,6 +179,11 @@ pub fn win_hide(app: AppHandle, state: State<'_, Arc<AppState>>, activation: u64
 
 #[tauri::command]
 pub fn app_set_resident(state: State<'_, Arc<AppState>>, on: bool) -> Result<(), String> {
+    set_resident(&state, on)
+}
+
+/// 빠른 시작(상주 + Windows 시작 시 실행). Finder 설정의 「Windows 시작 시 실행」도 이것을 쓴다(공통 설정).
+pub fn set_resident(state: &AppState, on: bool) -> Result<(), String> {
     if !crate::state::is_test_mode() {
         app_autostart(on)?;
     }
@@ -166,7 +198,7 @@ pub fn app_set_resident(state: State<'_, Arc<AppState>>, on: bool) -> Result<(),
 }
 
 #[cfg(windows)]
-fn windows_tray_icon() -> Option<tauri::image::Image<'static>> {
+fn windows_tray_icon(finder: bool) -> Option<tauri::image::Image<'static>> {
     use std::io::Cursor;
     use windows::core::w;
     use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
@@ -185,7 +217,12 @@ fn windows_tray_icon() -> Option<tauri::image::Image<'static>> {
             GetSystemMetricsForDpi(SM_CYSMICON, dpi),
         )
     };
-    let ico = include_bytes!("../icons/icon.ico");
+    // 팔공 업무도구: Finder가 켜져 있으면 트레이는 파란 Finder 그림
+    let ico: &[u8] = if finder {
+        include_bytes!("../icons/finder.ico")
+    } else {
+        include_bytes!("../icons/icon.ico")
+    };
     let count = u16::from_le_bytes([ico[4], ico[5]]);
     // Windows expects GRPICONDIR, whose entries end in a resource ID instead of a file offset.
     let mut group = ico[..6].to_vec();
@@ -213,17 +250,37 @@ fn windows_tray_icon() -> Option<tauri::image::Image<'static>> {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let finder = crate::finder::is_enabled(app);
     let open = MenuItem::with_id(app, "open", "팔공PDF 열기", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "완전히 종료", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &sep, &quit])?;
+    let quit = MenuItem::with_id(app, "quit", if finder { "종료" } else { "완전히 종료" }, true, None::<&str>)?;
+    let menu = if finder {
+        let open_finder = MenuItem::with_id(app, "open-finder", "팔공Finder 열기", true, None::<&str>)?;
+        let pause = MenuItem::with_id(app, "pause", pause_label(crate::finder::is_paused(app)), true, None::<&str>)?;
+        let sep2 = PredefinedMenuItem::separator(app)?;
+        let menu = if crate::finder::pdf_enabled(app) {
+            Menu::with_items(app, &[&open, &open_finder, &sep, &pause, &sep2, &quit])?
+        } else {
+            Menu::with_items(app, &[&open_finder, &sep, &pause, &sep2, &quit])?
+        };
+        *TRAY_PAUSE.lock().unwrap() = Some(pause);
+        menu
+    } else {
+        Menu::with_items(app, &[&open, &sep, &quit])?
+    };
     let mut b = TrayIconBuilder::with_id("main")
-        .tooltip("팔공PDF")
+        .tooltip(if finder { "팔공 업무도구" } else { "팔공PDF" })
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "open" => reveal(app),
-            "quit" => crate::resident::quit(app, "tray-quit"),
+            "open-finder" => crate::finder::show(app),
+            "pause" => {
+                if let Some(paused) = crate::finder::toggle_pause(app) {
+                    set_tray_paused(app, paused);
+                }
+            }
+            "quit" => crate::resident::request_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, ev| {
@@ -233,11 +290,16 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = ev
             {
-                reveal(tray.app_handle());
+                // 트레이 그림이 Finder면 왼쪽 클릭도 Finder
+                if crate::finder::is_enabled(tray.app_handle()) {
+                    crate::finder::show(tray.app_handle());
+                } else {
+                    reveal(tray.app_handle());
+                }
             }
         });
     #[cfg(windows)]
-    let icon = windows_tray_icon();
+    let icon = windows_tray_icon(finder);
     #[cfg(not(windows))]
     let icon = None;
     if let Some(icon) = icon.or_else(|| app.default_window_icon().cloned()) {
@@ -247,10 +309,43 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+static TRAY_PAUSE: std::sync::Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>> = std::sync::Mutex::new(None);
+
+fn pause_label(paused: bool) -> &'static str {
+    if paused {
+        "색인 다시 시작"
+    } else {
+        "색인 잠시 멈춤"
+    }
+}
+
+/// Finder 색인 멈춤 상태를 트레이 메뉴 글자에 맞춘다
+pub fn set_tray_paused(_app: &AppHandle, paused: bool) {
+    if let Some(item) = TRAY_PAUSE.lock().unwrap().as_ref() {
+        let _ = item.set_text(pause_label(paused));
+    }
+}
+
 // ───────────── Windows 시작 시 미리 띄우기 ─────────────
+
+/// 개발용 빌드(`register::kind() == "dev"`)이거나 `\target\` 폴더에서 실행 중인지 판정한다.
+fn is_target_exe_path(path: &std::path::Path) -> bool {
+    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    norm.contains("\\target\\")
+}
+
+pub fn is_dev_autostart_blocked() -> bool {
+    crate::register::kind() == "dev"
+        || std::env::current_exe()
+            .ok()
+            .is_some_and(|p| is_target_exe_path(&p))
+}
 
 /// NSIS 제거 단계에서도 같은 Run 값 이름을 사용한다.
 pub fn app_autostart(on: bool) -> Result<(), String> {
+    if is_dev_autostart_blocked() {
+        return Ok(());
+    }
     #[cfg(windows)]
     unsafe {
         use windows::core::w;
@@ -482,5 +577,24 @@ pub mod splash {
             text(hdc, &msg, RECT { left: px(40.0), top: px(40.0), right: rc.right - px(40.0), bottom: rc.bottom }, px(13.0), 400, w!("Malgun Gothic"), 0x009C_918A, f | DT_CENTER.0 | DT_END_ELLIPSIS.0);
         }
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn target_exe_path_is_blocked() {
+        assert!(is_target_exe_path(Path::new(r"D:\Dev\ONpdf\src-tauri\target\debug\PalgongPDF.exe")));
+        assert!(is_target_exe_path(Path::new(r"D:/Dev/ONpdf/src-tauri/TARGET/release/PalgongPDF.exe")));
+        assert!(!is_target_exe_path(Path::new(r"C:\Users\user\AppData\Local\Programs\PalgongPDF\PalgongPDF.exe")));
+    }
+
+    #[test]
+    fn dev_autostart_blocked_in_cargo_test() {
+        assert!(is_dev_autostart_blocked());
+        assert!(app_autostart(true).is_ok());
     }
 }

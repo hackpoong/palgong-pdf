@@ -4,6 +4,7 @@ import { isPdfPath, uid } from '../ui.js';
 import { isTripReport } from '../gwannae/parse.js';
 import { readEvidence } from './evidence.js';
 import { documentKind, pageText, parseTravelDocument, readPageText, readTravelDocument } from './parse.js';
+import { telemetry } from '../telemetry.js';
 
 function pageReader(engine, source, index, w, h, info) {
   const args = { src: source, idx: index };
@@ -38,9 +39,15 @@ export async function detectTravelTab(tab) {
 
 export async function loadTravelSource({ path, password }) {
   const bytes = await fetchFile(path);
-  const travel = await readFile(bytes, 'pdf', password, readTravelDocument);
-  if (!travel.trips.length) throw new Error('근무지외 출장 기록을 찾지 못했습니다.');
-  return { ...travel, source: { path, bytes, password } };
+  try {
+    const travel = await readFile(bytes, 'pdf', password, readTravelDocument);
+    if (!travel.trips.length) throw new Error('근무지외 출장 기록을 찾지 못했습니다.');
+    telemetry?.metric('use', 'gwanoe.read.done');
+    return { ...travel, source: { path, bytes, password } };
+  } catch (e) {
+    telemetry?.metric('use', 'gwanoe.read.fail');
+    throw e;
+  }
 }
 
 async function readFile(bytes, kind, password, read) {

@@ -126,13 +126,15 @@ export function angledScanCoverage(scan, [left, top, right, bottom], fraction) {
   return false;
 }
 
-export function scanRaster(mupdf, page, box, turn, angle, w, h, scale) {
+// fit=false: 기울기만 돌릴 때 크기를 줄이지 않고, 돌아서 쪽 밖으로 나간 모서리는 잘라 낸다(빈 곳은 흰색)
+// zoom: 쪽 크기는 그대로 두고 그림만 키운다(밖으로 나간 부분은 잘림)
+export function scanRaster(mupdf, page, box, turn, angle, w, h, scale, fit = true, zoom = 1) {
   const { Matrix, Rect } = mupdf;
   const [l, t, r, b] = box;
   let matrix = Matrix.concat(Matrix.translate(-(l + r) / 2, -(t + b) / 2), Matrix.rotate(turn - angle));
   const bounds = Rect.transform(box, matrix);
-  const fitScale = Math.min(w / (bounds[2] - bounds[0]), h / (bounds[3] - bounds[1]));
-  matrix = Matrix.concat(matrix, Matrix.scale(scale * fitScale, scale * fitScale));
+  const fitScale = fit ? Math.min(w / (bounds[2] - bounds[0]), h / (bounds[3] - bounds[1])) : 1;
+  matrix = Matrix.concat(matrix, Matrix.scale(scale * fitScale * zoom, scale * fitScale * zoom));
   matrix = Matrix.concat(matrix, Matrix.translate(w * scale / 2, h * scale / 2));
   const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
   if (width * height > MAX_PIXELS) {
@@ -160,7 +162,9 @@ export function scanExtent(box, turn) {
   return turn % 180 ? [h, w] : [w, h];
 }
 
-export function scanOcrChoice(results) {
+// o: 문서를 열 때 저절로 묻는 경우처럼 더 확실할 때만 돌리려면 기준을 높인다
+export function scanOcrChoice(results, o = {}) {
+  const { minLetters = 8, minWords = 2, margin = 0.2 } = o;
   const rank = results.map(({ rotation, result }) => {
     let letters = 0, words = 0, score = 0;
     if (result?.ok) for (const line of result.lines || []) {
@@ -179,8 +183,8 @@ export function scanOcrChoice(results) {
     return { rotation, letters, words, score, angle: Number.isFinite(result?.angle) ? result.angle : null };
   }).sort((a, b) => b.score - a.score);
   const best = rank[0], second = rank[1];
-  const clear = best?.letters >= 8 && best.words >= 2 &&
-    best.score >= (second?.score || 0) + Math.max(5, (second?.score || 0) * 0.2);
+  const clear = best?.letters >= minLetters && best.words >= minWords &&
+    best.score >= (second?.score || 0) + Math.max(5, (second?.score || 0) * margin);
   const choice = clear ? best : rank.find(item => item.rotation === 0);
   return { rotation: choice?.rotation || 0, angle: choice?.letters >= 4 ? choice.angle : null };
 }
@@ -272,6 +276,48 @@ export function scanIsBlank(pixmap) {
 }
 
 const TONE = { weak: [8, 1.13], normal: [17, 1.36], strong: [27, 1.68] };
+
+// 스캔 문서 정리의 색·밝기: 배경 하얗게(0~100), 밝기·대비(-50~50), 색(keep·gray·bw).
+// 회색·흑백이면 세 채널을 같은 값으로 맞춘다(저장할 때 회색 그림으로 바꿈).
+export function toneScan(pixmap, { white = 0, bright = 0, contrast = 0, color = 'keep' } = {}) {
+  if (!white && !bright && !contrast && color === 'keep') return;
+  const pixels = pixmap.getPixels();
+  const paper = white ? paperTone(pixels) : 255;
+  const wp = Math.max(96, 255 - (255 - paper + 12) * white / 100);
+  const k = 2 ** (contrast / 50), add = bright * 1.6;
+  const lut = Uint8Array.from({ length: 256 }, (_, v) => {
+    let x = Math.min(255, v * 255 / wp);
+    x = (x - 128) * k + 128 + add;
+    return Math.max(0, Math.min(255, Math.round(x)));
+  });
+  let cut = 0;
+  if (color === 'bw') {
+    // 오츠 방법으로 글자와 바탕을 가르는 밝기를 찾는다
+    const hist = new Float64Array(256);
+    for (let i = 0; i < pixels.length; i += 3) hist[lut[luma(pixels[i], pixels[i + 1], pixels[i + 2])]]++;
+    const total = pixels.length / 3;
+    let sum = 0, sumB = 0, wB = 0, best = -1;
+    for (let i = 0; i < 256; i++) sum += i * hist[i];
+    for (let i = 0; i < 256; i++) {
+      wB += hist[i];
+      if (!wB) continue;
+      const wF = total - wB;
+      if (!wF) break;
+      sumB += i * hist[i];
+      const between = wB * wF * (sumB / wB - (sum - sumB) / wF) ** 2;
+      if (between > best) { best = between; cut = i; }
+    }
+  }
+  for (let i = 0; i < pixels.length; i += 3) {
+    if (color === 'keep') {
+      pixels[i] = lut[pixels[i]]; pixels[i + 1] = lut[pixels[i + 1]]; pixels[i + 2] = lut[pixels[i + 2]];
+    } else {
+      let v = lut[luma(pixels[i], pixels[i + 1], pixels[i + 2])];
+      if (color === 'bw') v = v > cut ? 255 : 0;
+      pixels[i] = pixels[i + 1] = pixels[i + 2] = v;
+    }
+  }
+}
 
 export function sharpenScan(pixmap, strength) {
   const pixels = pixmap.getPixels(), w = pixmap.getWidth(), h = pixmap.getHeight();

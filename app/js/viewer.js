@@ -6,6 +6,7 @@ import { rangeRects } from './engine/textfind.js';
 import { HIGHLIGHT_COLORS, STROKE_WIDTH } from './optbar.js';
 import { pngURL } from './stamp.js';
 import { sortStamps } from './stamptext.js';
+import { telemetry } from './telemetry.js';
 
 // 메뉴에 보일 색 이름: 색상값으로 대략의 우리말 이름을 붙인다(예: 노랑, 연한 파랑).
 function colorName(hex) {
@@ -25,6 +26,8 @@ function colorName(hex) {
 const PT = 96 / 72;
 const GAP = 8, ROW_GAP = 12, PAD_X = 16, PAD_T = 12, BAR_H = 56, SB = 10;
 const MIN_Z = 0.1, MAX_Z = 16;
+// 스캔 문서 정리의 쪽 둘레 반원: 쪽을 감싼 원과의 틈, 눈금·숫자 두께, 보이는 범위(위쪽 0° 기준 ±)
+const ARC_GAP = 14, ARC_OUT = 40, ARC_SPAN = 50, ARC_MAX = 45;
 const ZOOM_LIST = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 const MAX_PIXELS = 7e6;
 const PAGE_CACHE_PIXELS = 36e6;
@@ -166,7 +169,7 @@ export class Viewer {
     this.drawFindTrackSoon = rafThrottle(() => this.drawFindTrack());
     this.bar = this.buildBar();
     this.ocrStatus = h('span', { role: 'status' });
-    const stopOcr = iconButton('dismiss16', '글자 인식 중지', () => tab.stopOcr());
+    const stopOcr = iconButton('dismiss16', '글자 인식 중지', () => tab.stopOcr(true));
     stopOcr.setAttribute('aria-label', '글자 인식 중지');
     this.ocrProgress = h('div', { class: 'v-ocr', hidden: true }, this.ocrStatus, stopOcr);
     this.anchorEl = h('div', { class: 'v-autoscroll' }, icon('scroll', 20));
@@ -400,7 +403,8 @@ export class Viewer {
       else { sw = rows[curRow].fitW; mh = rows[curRow].maxH; }
       const aw = W - 2 * PAD_X - gaps, ah = H - PAD_T - BAR_H;
       let z;
-      if (v.mode === 'page') z = Math.min(aw / sw, ah / mh) / PT;
+      if (v.mode === 'arc') z = this.arcZoom(rows[curRow], W, H);
+      else if (v.mode === 'page') z = Math.min(aw / sw, ah / mh) / PT;
       else if (v.mode === 'width') {
         z = aw / sw / PT;
         const tall = (v.cont && rows.length > 1) || PAD_T + mh * z * PT + BAR_H > H + 0.5;
@@ -466,6 +470,7 @@ export class Viewer {
     this.sideScrollTop = this.scroller.scrollTop;
     this.sync();
     this.updateBar();
+    this.drawScanArc();
   }
 
   // 결과나 배치가 바뀔 때만 전체 마커와 쪽별 세로 좌표를 준비한다.
@@ -663,6 +668,7 @@ export class Viewer {
   setZoom(z, mode, pt) {
     this.lastZoomMove = performance.now();
     const v = this.tab.view;
+    if (mode !== v.mode) telemetry?.metric('use', mode === 'custom' ? 'view.zoom.custom' : 'view.zoom.fit');
     const a = this.captureAnchor(pt);
     v.mode = mode;
     if (z != null) v.zoom = clamp(z, MIN_Z, MAX_Z);
@@ -924,8 +930,112 @@ export class Viewer {
     const el = h('div', { class: 'pg', dataset: { id: p.id } }, canvas, ov);
     const pv = { id: p.id, page: p, el, canvas, ov, layers, key: null, scale: 0, job: null, detail: null, detailJob: null, detailKey: '' };
     if (this.scanPreview?.id === p.id) this.mountScanPreview(pv);
+    if (this.scanLive) this.paintScanLive(pv);
     return pv;
   }
+
+  // ───────────── 스캔 문서 정리 ─────────────
+  // live = { id, angle(시계 방향 °), zoom(1~1.5), filter(CSS), grid } : 지금 쪽을 바로 돌리고 색을 어림해 보인다(정확한 미리보기 전)
+  setScanLive(live) {
+    this.scanLive = live;
+    for (const pv of this.views.values()) this.paintScanLive(pv);
+    this.drawScanArc();
+  }
+
+  paintScanLive(pv) {
+    const live = this.scanLive, on = !!live && pv.id === live.id;
+    const zoom = on && live.zoom > 1 ? live.zoom : 1;
+    pv.el.classList.toggle('scan-live', on && (!!live.angle || zoom !== 1 || !!live.filter));
+    pv.el.classList.toggle('scan-grid', on && !!live.grid);
+    pv.el.style.setProperty('--scan-rot', on ? (live.angle || 0) + 'deg' : '0deg');
+    pv.el.style.setProperty('--scan-zoom', String(zoom));
+    pv.el.style.setProperty('--scan-filter', on && live.filter ? live.filter : 'none');
+  }
+
+  // arc = { id, get(), set(angle), dragging(on) }: 패널이 열린 동안 지금 쪽 하나만, 위쪽에 눈금 반원이 들어가게 줄여 보인다.
+  // 보던 방식(연속·두 쪽·배율)은 닫을 때 되돌린다.
+  setScanArc(arc) {
+    const t = this.tab, v = t.view;
+    this.scanArc = arc;
+    if (arc && !this.arcSaved) {
+      this.arcSaved = { mode: v.mode, zoom: v.zoom, cont: v.cont, two: v.two };
+      Object.assign(v, { mode: 'arc', cont: false, two: false });
+      t.emit('view');
+    } else if (!arc && this.arcSaved) {
+      Object.assign(v, this.arcSaved);
+      this.arcSaved = null;
+      t.emit('view');
+    } else if (arc) this.layout(false);
+    else this.drawScanArc();
+  }
+
+  // 쪽을 감싼 원(반지름 = 대각선 절반) + 틈 + 눈금이 위쪽 여백과 좌우에 들어가는 배율
+  arcZoom(r, W, H) {
+    const D = Math.hypot(r.sumW, r.maxH) / 2, ah = H - PAD_T - BAR_H;
+    const reach = Math.sin(ARC_SPAN * Math.PI / 180) + 0.04;
+    const s = Math.min(PAD_T + ah / 2 - ARC_GAP - ARC_OUT - 6, (W / 2 - 10) / reach - ARC_GAP - ARC_OUT) / D;
+    return clamp(s / PT, MIN_Z, MAX_Z);
+  }
+
+  drawScanArc() {
+    const sc = this.scanArc, g = sc && this.tab.mode !== 'grid' ? this.geom.get(sc.id) : null;
+    if (!g) { this.arcEl?.remove(); return; }
+    if (!this.arcEl) {
+      this.arcEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      this.arcEl.setAttribute('class', 'scan-arc');
+      this.arcEl.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || !e.target.closest('.arc-hit, .arc-knob')) return;
+        e.stopPropagation();
+        this.arcDrag(e);
+      });
+    }
+    if (this.arcEl.parentNode !== this.content) this.content.appendChild(this.arcEl);
+    this.arcEl.setAttribute('width', Math.round(this.contentW));
+    this.arcEl.setAttribute('height', Math.round(this.contentH));
+    const cx = g.x + g.w / 2, cy = g.y + g.h / 2, R = Math.hypot(g.w, g.h) / 2 + ARC_GAP;
+    this.arcGeo = { cx, cy, R };
+    // 0°는 위, 시계 방향이 +
+    const at = (r, d) => { const q = (d - 90) * Math.PI / 180; return [cx + r * Math.cos(q), cy + r * Math.sin(q)]; };
+    const f = v => Math.round(v * 10) / 10;
+    const path = (r, a0, a1) => { const [x0, y0] = at(r, a0), [x1, y1] = at(r, a1); return `M${f(x0)} ${f(y0)}A${f(r)} ${f(r)} 0 0 1 ${f(x1)} ${f(y1)}`; };
+    let out = `<path class="arc-hit" d="${path(R + 16, -ARC_SPAN - 2, ARC_SPAN + 2)}"/><path class="arc-line" d="${path(R, -ARC_SPAN, ARC_SPAN)}"/>`;
+    for (let d = -ARC_MAX; d <= ARC_MAX; d++) {
+      const L = d % 15 === 0 ? 14 : d % 5 === 0 ? 9 : 5;
+      const [x1, y1] = at(R, d), [x2, y2] = at(R + L, d);
+      out += `<line class="${d % 5 ? 't1' : 't5'}" x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}"/>`;
+      if (d % 15 === 0) { const [x, y] = at(R + 27, d); out += `<text x="${f(x)}" y="${f(y + 4)}">${d > 0 ? '+' : ''}${d}°</text>`; }
+    }
+    const a = sc.get(), [kx, ky] = at(R, a), [ix, iy] = at(R - 18, a);
+    out += `<line class="arc-needle" x1="${f(ix)}" y1="${f(iy)}" x2="${f(kx)}" y2="${f(ky)}"/><circle class="arc-knob" cx="${f(kx)}" cy="${f(ky)}" r="9"/>`;
+    // 위쪽은 창 끝이라 잘리므로 반원 안쪽(손잡이 아래)에 보인다
+    if (this.arcSlow > 1) { const [x, y] = at(R - 34, a); out += `<text class="arc-slow" x="${f(x)}" y="${f(y + 4)}">천천히 ×1/${this.arcSlow}</text>`; }
+    this.arcEl.innerHTML = out;
+  }
+
+  // 반원 띠나 손잡이를 끌어 돌린다. 띠에서 바깥쪽으로 멀리 끌수록 천천히(1/2·1/4·1/10).
+  arcDrag(e) {
+    const sc = this.scanArc, geo = this.arcGeo;
+    if (!sc || !geo) return;
+    e.preventDefault();
+    const box = this.content.getBoundingClientRect(), cx = box.left + geo.cx, cy = box.top + geo.cy;
+    let last = Math.atan2(e.clientY - cy, e.clientX - cx), value = sc.get();
+    sc.dragging?.(true);
+    dragTrack(e, {
+      cursor: 'grabbing',
+      move: ev => {
+        const now = Math.atan2(ev.clientY - cy, ev.clientX - cx);
+        const d = ((now - last) * 180 / Math.PI + 540) % 360 - 180;
+        last = now;
+        const far = Math.hypot(ev.clientX - cx, ev.clientY - cy) - geo.R;
+        const slow = far > 170 ? 10 : far > 110 ? 4 : far > 60 ? 2 : 1;
+        value = clamp(value + d / slow, -ARC_MAX, ARC_MAX);
+        this.arcSlow = slow;
+        sc.set(Math.round(value * 10) / 10);
+      },
+      end: () => { this.arcSlow = 1; sc.dragging?.(false); this.drawScanArc(); }
+    });
+  }
+
 
   mountScanPreview(pv) {
     pv.scanPreview = h('img', { class: 'scan-clean-preview', src: this.scanPreview.url, alt: '', draggable: false });
@@ -975,6 +1085,11 @@ export class Viewer {
     pv.el.classList.add('painted');
     if (this.firstPaintPending) {
       this.firstPaintPending = false;
+      if (this.tab._openStarted) {
+        const dt = performance.now() - this.tab._openStarted;
+        this.tab._openStarted = 0;
+        telemetry?.ms(this.tab._firstDocPaint ? 'firstPaint' : 'open', dt);
+      }
       this.tab.app.queuePatchnotes();
     }
     (this.tab.gwannae ?? this.tab.gwanoe)?.overlay.onPaint?.(pv);
@@ -1016,9 +1131,11 @@ export class Viewer {
         if (!okNow) {
           const hit = this.cache.get(key, base);
           if (hit) {
+            telemetry?.metric('use', 'view.paint.cache');
             if (pv.job) { pv.job.cancel(); pv.job = null; }
             this.paint(pv, hit, key, base);
           } else {
+            telemetry?.metric('use', 'view.paint.redraw');
             if (pv.key !== key) {
               const ph = this.cache.any(key) || t.thumbs.peek(p);
               if (ph) { this.paint(pv, ph, key, -1); }
@@ -1145,7 +1262,8 @@ export class Viewer {
     const gaps = v.two ? GAP : 0;
     const aw = W - 2 * PAD_X - gaps, ah = H - PAD_T - BAR_H;
     let z;
-    if (v.mode === 'page') z = Math.min(aw / r.fitW, ah / r.maxH) / PT;
+    if (v.mode === 'arc') z = this.arcZoom(r, W, H);
+    else if (v.mode === 'page') z = Math.min(aw / r.fitW, ah / r.maxH) / PT;
     else if (v.mode === 'width') {
       z = aw / r.fitW / PT;
       if (PAD_T + r.maxH * z * PT + BAR_H > H + 0.5) z = (aw - SB) / r.fitW / PT;
@@ -1267,36 +1385,152 @@ export class Viewer {
       L.appendChild(el);
     }
     const d = t.draft;
-    if (d && d.type === 'crop' && t.draftApplies(p)) {
-      const [W, H] = dispSize(p);
-      const m = d.m;
-      const x0 = clamp(m.l, 0, W - 20), y0 = clamp(m.t, 0, H - 20);
-      const x1 = clamp(W - m.r, x0 + 20, W), y1 = clamp(H - m.b, y0 + 20, H);
-      const dim = (l, tp, w, hh) => L.appendChild(h('div', { class: 'cr-dim', style: { left: l + 'px', top: tp + 'px', width: Math.max(0, w) + 'px', height: Math.max(0, hh) + 'px' } }));
-      dim(0, 0, W, y0); dim(0, y1, W, H - y1); dim(0, y0, x0, y1 - y0); dim(x1, y0, W - x1, y1 - y0);
-      L.appendChild(h('div', { class: 'cr-frame', style: { left: x0 + 'px', top: y0 + 'px', width: (x1 - x0) + 'px', height: (y1 - y0) + 'px' } }));
-      const handle = (side, x, y) => {
-        const el = h('div', { class: 'cr-h cr-' + side + ' ov-int', title: '끌어서 자를 범위 조정', style: { left: x + 'px', top: y + 'px' } }, h('span'));
-        el.addEventListener('pointerdown', e => {
-          if (e.button !== 0) return;
-          e.preventDefault(); e.stopPropagation();
-          const start = Object.assign({}, t.draft.m);
-          dragTrack(e, {
-            cursor: side === 't' || side === 'b' ? 'ns-resize' : 'ew-resize',
-            move: (ev, dx, dy) => {
-              const k = this.ppp, nm = Object.assign({}, start);
-              if (side === 't') nm.t = clamp(start.t + dy / k, 0, H - start.b - 20);
-              if (side === 'b') nm.b = clamp(start.b - dy / k, 0, H - start.t - 20);
-              if (side === 'l') nm.l = clamp(start.l + dx / k, 0, W - start.r - 20);
-              if (side === 'r') nm.r = clamp(start.r - dx / k, 0, W - start.l - 20);
-              t.setDraft(Object.assign({}, t.draft, { m: nm }));
-            }
-          });
-        });
-        L.appendChild(el);
-      };
-      handle('t', (x0 + x1) / 2, y0); handle('b', (x0 + x1) / 2, y1);
-      handle('l', x0, (y0 + y1) / 2); handle('r', x1, (y0 + y1) / 2);
+    if (d && d.type === 'crop' && t.draftApplies(p)) this.drawCrop(pv, L);
+  }
+
+  // 자르기: 포토샵 자르기 도구처럼 — 모서리·변 손잡이, 상자 안을 끌면 옮기기, 어두운 곳을 끌면 새 상자,
+  // 끄는 동안 3등분 격자. 상자를 두 번 누르거나 Enter로 적용(패널이 cropapply를 받음)
+  drawCrop(pv, L) {
+    const t = this.tab, p = pv.page, MIN = 20;
+    const [W, H] = dispSize(p);
+    const m = t.draft.m;
+    const x0 = clamp(m.l, 0, W - MIN), y0 = clamp(m.t, 0, H - MIN);
+    const x1 = clamp(W - m.r, x0 + MIN, W), y1 = clamp(H - m.b, y0 + MIN, H);
+    const at = e => {
+      const r = pv.el.getBoundingClientRect();
+      return [clamp((e.clientX - r.left) / this.ppp, 0, W), clamp((e.clientY - r.top) / this.ppp, 0, H)];
+    };
+    const put = (a, b, c, dd) => t.setDraft(Object.assign({}, t.draft, { m: { l: a, t: b, r: W - c, b: H - dd } }));
+    // 비율: 패널에서 고른 비율, 없으면 Shift를 누른 동안 끌기 시작할 때의 비율
+    const ratioOf = (w, hh, ev, keep) => {
+      const r = t.draft.ratio;
+      if (r === 'page') return W / H;
+      if (r === 'a4') return w >= hh ? 297 / 210 : 210 / 297;
+      return ev?.shiftKey && keep ? keep : null;
+    };
+    const drag = (e, cursor, move) => {
+      if (e.button !== 0) return;
+      e.preventDefault(); e.stopPropagation();
+      const start = at(e);
+      this.cropDragging = true;
+      dragTrack(e, {
+        cursor,
+        move: ev => move(at(ev), start, ev),
+        end: () => { this.cropDragging = false; if (t.draft?.type === 'crop') t.setDraft(Object.assign({}, t.draft)); }
+      });
+    };
+    // 고정점(ax, ay)에서 q 쪽으로 비율 R인 상자 (sx, sy: 넓힐 방향)
+    const ratioBox = (ax, ay, q, R, sx, sy) => {
+      const mw = sx > 0 ? W - ax : ax, mh = sy > 0 ? H - ay : ay;
+      let w = Math.max(0, sx * (q[0] - ax)), hh = Math.max(0, sy * (q[1] - ay));
+      if (w < hh * R) w = hh * R; else hh = w / R;
+      if (w < MIN) { w = MIN; hh = w / R; }
+      if (hh < MIN) { hh = MIN; w = hh * R; }
+      const k = Math.min(1, mw / w, mh / hh);
+      w *= k; hh *= k;
+      if (w < MIN - 0.5 || hh < MIN - 0.5) return null;
+      const a = sx > 0 ? ax : ax - w, b = sy > 0 ? ay : ay - hh;
+      return [a, b, a + w, b + hh];
+    };
+    // 어두운 곳을 끌면 새 상자
+    const fresh = e => drag(e, 'crosshair', (q, s, ev) => {
+      if (Math.abs(q[0] - s[0]) < 2 && Math.abs(q[1] - s[1]) < 2) return;
+      const R = ratioOf(Math.abs(q[0] - s[0]), Math.abs(q[1] - s[1]), ev, null);
+      if (R) {
+        const bx = ratioBox(s[0], s[1], q, R, q[0] >= s[0] ? 1 : -1, q[1] >= s[1] ? 1 : -1);
+        if (bx) put(...bx);
+        return;
+      }
+      let a = Math.min(q[0], s[0]), c = Math.max(q[0], s[0]), b = Math.min(q[1], s[1]), dd = Math.max(q[1], s[1]);
+      if (c - a < MIN) { c = Math.min(W, a + MIN); a = c - MIN; }
+      if (dd - b < MIN) { dd = Math.min(H, b + MIN); b = dd - MIN; }
+      put(a, b, c, dd);
+    });
+    const dim = (l, tp, w, hh) => {
+      const el = h('div', { class: 'cr-dim ov-int', title: '끌어서 자를 범위를 새로 그립니다',
+        style: { left: l + 'px', top: tp + 'px', width: Math.max(0, w) + 'px', height: Math.max(0, hh) + 'px' } });
+      el.addEventListener('pointerdown', fresh);
+      L.appendChild(el);
+    };
+    dim(0, 0, W, y0); dim(0, y1, W, H - y1); dim(0, y0, x0, y1 - y0); dim(x1, y0, W - x1, y1 - y0);
+    // 아직 자르지 않아 상자가 쪽 전체면, 상자 안을 끌어도 새 상자를 그린다
+    const whole = x0 < 0.5 && y0 < 0.5 && x1 > W - 0.5 && y1 > H - 0.5;
+    const frame = h('div', { class: 'cr-frame ov-int' + (whole ? ' whole' : '') + (this.cropDragging ? ' dragging' : ''),
+      title: whole ? '끌어서 자를 범위를 그립니다' : '끌어서 옮기기 · 두 번 누르면 적용',
+      style: { left: x0 + 'px', top: y0 + 'px', width: (x1 - x0) + 'px', height: (y1 - y0) + 'px' } });
+    // 두 번 누르기: 첫 누름 뒤 상자가 다시 그려져 dblclick이 오지 않으므로, 누른 때·자리를 기억해 직접 가린다
+    frame.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      const now = performance.now(), last = this.cropTap;
+      this.cropTap = { t: now, x: e.clientX, y: e.clientY };
+      if (!whole && last && now - last.t < 450 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 6) {
+        this.cropTap = null;
+        e.preventDefault(); e.stopPropagation();
+        t.emit('cropapply');
+        return;
+      }
+      if (whole) fresh(e);
+      else drag(e, 'move', (q, s) => {
+        const dx = clamp(q[0] - s[0], -x0, W - x1), dy = clamp(q[1] - s[1], -y0, H - y1);
+        put(x0 + dx, y0 + dy, x1 + dx, y1 + dy);
+      });
+    });
+    L.appendChild(frame);
+    const keep = (x1 - x0) / (y1 - y0);
+    // 손잡이·변 끌기 (비율이 정해져 있으면 모서리는 맞은편 모서리 기준, 변은 가운데 기준으로 함께 늘어남)
+    const resize = side => (q, s, ev) => {
+      const R = ratioOf(x1 - x0, y1 - y0, ev, keep);
+      if (R && side.length === 2) {
+        const sx = side.includes('e') ? 1 : -1, sy = side.includes('s') ? 1 : -1;
+        const bx = ratioBox(sx > 0 ? x0 : x1, sy > 0 ? y0 : y1, q, R, sx, sy);
+        if (bx) put(...bx);
+        return;
+      }
+      if (R) {
+        if (side === 'e' || side === 'w') {
+          let w = clamp(side === 'e' ? q[0] - x0 : x1 - q[0], MIN, side === 'e' ? W - x0 : x1), hh = w / R;
+          if (hh > H) { hh = H; w = hh * R; }
+          if (hh < MIN) { hh = MIN; w = hh * R; }
+          const b = clamp((y0 + y1) / 2 - hh / 2, 0, H - hh), a = side === 'e' ? x0 : x1 - w;
+          put(a, b, a + w, b + hh);
+        } else {
+          let hh = clamp(side === 's' ? q[1] - y0 : y1 - q[1], MIN, side === 's' ? H - y0 : y1), w = hh * R;
+          if (w > W) { w = W; hh = w / R; }
+          if (w < MIN) { w = MIN; hh = w / R; }
+          const a = clamp((x0 + x1) / 2 - w / 2, 0, W - w), b = side === 's' ? y0 : y1 - hh;
+          put(a, b, a + w, b + hh);
+        }
+        return;
+      }
+      let a = x0, b = y0, c = x1, dd = y1;
+      if (side.includes('w')) a = Math.min(q[0], x1 - MIN);
+      if (side.includes('e')) c = Math.max(q[0], x0 + MIN);
+      if (side.includes('n')) b = Math.min(q[1], y1 - MIN);
+      if (side.includes('s')) dd = Math.max(q[1], y0 + MIN);
+      put(a, b, c, dd);
+    };
+    const cursors = { n: 'ns-resize', s: 'ns-resize', w: 'ew-resize', e: 'ew-resize', nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize' };
+    // 변 어디를 잡아도 끌린다 (화면에서 10px 두께)
+    const band = 'calc(10px / var(--s, 1))', half = v => `calc(${v}px - 5px / var(--s, 1))`;
+    const edges = {
+      n: { left: x0 + 'px', top: half(y0), width: (x1 - x0) + 'px', height: band },
+      s: { left: x0 + 'px', top: half(y1), width: (x1 - x0) + 'px', height: band },
+      w: { left: half(x0), top: y0 + 'px', width: band, height: (y1 - y0) + 'px' },
+      e: { left: half(x1), top: y0 + 'px', width: band, height: (y1 - y0) + 'px' }
+    };
+    for (const [side, style] of Object.entries(edges)) {
+      const el = h('div', { class: 'cr-edge ov-int', title: '끌어서 자를 범위 조정', style: Object.assign({ cursor: cursors[side] }, style) });
+      el.addEventListener('pointerdown', e => drag(e, cursors[side], resize(side)));
+      L.appendChild(el);
+    }
+    // 포토샵처럼 모서리는 L자, 변 가운데는 짧은 막대
+    const spots = { nw: [x0, y0], n: [(x0 + x1) / 2, y0], ne: [x1, y0], e: [x1, (y0 + y1) / 2],
+      se: [x1, y1], s: [(x0 + x1) / 2, y1], sw: [x0, y1], w: [x0, (y0 + y1) / 2] };
+    for (const [side, [x, y]] of Object.entries(spots)) {
+      const el = h('div', { class: 'cr-h cr-' + side + ' ov-int', title: side.length === 2 ? '끌어서 자를 범위 조정 · Shift를 누르면 비율 유지' : '끌어서 자를 범위 조정',
+        style: { left: x + 'px', top: y + 'px' } }, h('span', null, h('i', { style: { cursor: cursors[side] } })));
+      el.addEventListener('pointerdown', e => drag(e, cursors[side], resize(side)));
+      L.appendChild(el);
     }
   }
 
@@ -1501,8 +1735,12 @@ export class Viewer {
         }
       }
       const c = hitChar(t.infoCached(p), hit.x, hit.y, false);
-      if (c || mode === 'text') { if (c) this.textDrag(e, hit, 'mask'); return; }
+      if (c || mode === 'text') {
+        if (c) { telemetry?.metric('use', 'mask.mode.manual'); this.textDrag(e, hit, 'mask'); }
+        return;
+      }
     }
+    telemetry?.metric('use', 'mask.mode.manual');
     e.preventDefault();
     const sx = hit.X, sy = hit.Y;
     dragTrack(e, {
@@ -1770,11 +2008,12 @@ export class Viewer {
           edit && { label: '텍스트 수정', icon: 'textedit', hint: 'Ctrl+T', onClick: edit },
           query && { label: `"${chars.slice(0, 12).join('')}${chars.length > 12 ? '…' : ''}" 찾기`, icon: 'search', onClick: () => t.finder.open('doc', query) },
           '-',
-          { label: '형광펜', icon: 'highlight', onClick: () => t.markSelection('hl') },
           { label: '밑줄', icon: 'underline', onClick: () => t.markSelection('ul') },
           { label: '취소선', icon: 'strike', onClick: () => t.markSelection('st') },
+          '-',
+          { label: '형광펜', icon: 'highlight', onClick: () => t.markSelection('hl') },
           { label: '메모', icon: 'note', onClick: () => this.an.memoFromSelection() },
-          '-', { label: '마스킹', icon: 'mask', onClick: () => t.markSelection('mask') }
+          { label: '가리기', icon: 'mask', onClick: () => t.markSelection('mask') }
         ]);
       }
       const markup = vector || t.markAt(p, x, y, ['ul', 'st'], 2 / this.ppp);
@@ -1850,12 +2089,12 @@ export class Viewer {
         { label: '복사', icon: 'copy', hint: 'Ctrl+C', onClick: () => t.copySelection() },
         ...(edit ? [edit] : []),
         '-',
-        { label: '형광펜', icon: 'highlight', onClick: () => t.markSelection('hl') },
         { label: '밑줄', icon: 'underline', onClick: () => t.markSelection('ul') },
         { label: '취소선', icon: 'strike', onClick: () => t.markSelection('st') },
-        { label: '메모', icon: 'note', onClick: () => this.an.memoFromSelection() },
         '-',
-        { label: '마스킹', icon: 'mask', onClick: () => t.markSelection('mask') }
+        { label: '형광펜', icon: 'highlight', onClick: () => t.markSelection('hl') },
+        { label: '메모', icon: 'note', onClick: () => this.an.memoFromSelection() },
+        { label: '가리기', icon: 'mask', onClick: () => t.markSelection('mask') }
       ], { x: e.clientX, y: e.clientY });
       return;
     }

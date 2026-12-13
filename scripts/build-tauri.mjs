@@ -27,13 +27,25 @@ function run(cmd, args) {
 run(process.execPath, [path.join(root, 'scripts', 'make-notices.mjs')]);
 run(process.execPath, [path.join(root, 'scripts', 'prepare-tauri.mjs')]);
 
+const cargo = process.env.CARGO || 'cargo';
+run(cargo, ['build', '--release', '--offline', '--manifest-path', path.join(root, 'crates', 'index-svc', 'Cargo.toml')]);
+const indexSvcBin = path.join(root, 'crates', 'index-svc', 'target', 'release', 'PalgongIndexSvc.exe');
+if (!fs.existsSync(indexSvcBin)) {
+  throw new Error(`빠른 색인 서비스 실행 파일을 찾지 못했습니다: ${indexSvcBin}`);
+}
+const indexSvcBytes = fs.statSync(indexSvcBin).size;
+console.log(`PalgongIndexSvc.exe 빌드 완료: ${(indexSvcBytes / 1048576).toFixed(2)} MB (${indexSvcBytes} bytes)`);
+
 const buildArgs = [tauriCli, 'build'];
 const signed = Boolean(process.env.TAURI_SIGNING_PRIVATE_KEY?.trim());
-const bundle = { createUpdaterArtifacts: signed };
+const resources = {
+  '../crates/index-svc/target/release/PalgongIndexSvc.exe': 'PalgongIndexSvc.exe',
+};
 const hwpModule = '../vendor/hwp/FilePathCheckerModuleExample.dll';
 if (fs.existsSync(path.join(root, 'src-tauri', hwpModule))) {
-  bundle.resources = { [hwpModule]: 'hwp/FilePathCheckerModuleExample.dll' };
+  resources[hwpModule] = 'hwp/FilePathCheckerModuleExample.dll';
 }
+const bundle = { createUpdaterArtifacts: signed, resources };
 const endpoints = githubRepo ? [`https://github.com/${githubRepo}/releases/latest/download/latest.json`] : [];
 buildArgs.push('--config', JSON.stringify({ bundle, plugins: { updater: { endpoints } } }));
 run(process.execPath, buildArgs);

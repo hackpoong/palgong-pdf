@@ -151,6 +151,10 @@ pub fn show_main_window(win: &WebviewWindow, state: &AppState) {
     let hwnd = crate::boot::hwnd_of(win);
     if first {
         state.timing.mark("window_shown");
+        let show_ms = state.timing.start.elapsed().as_millis() as u64;
+        let show_key = format!("winShowMs.{}", crate::telemetry::bucket_ms(show_ms));
+        state.native_telemetry.record(&state.data_dir, &[], &[(&show_key, 1)], false);
+        crate::resident::record_show_memory(state);
         // 시작 화면에서 넘어갈 때는 나타나는 애니메이션 없이 바로 바꾼다.
         #[cfg(windows)]
         if let (Some(_), Some(h)) = (splash, hwnd) {

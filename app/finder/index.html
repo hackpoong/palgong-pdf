@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>팔공Finder</title>
+  <link rel="stylesheet" href="styles/app.css">
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="page" viewBox="0 0 26 32"><path d="M5.5 1H16l7 7v20.5a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 3 28.5v-25A2.5 2.5 0 0 1 5.5 1z" fill="currentColor" fill-opacity=".07" stroke="currentColor" stroke-width="1.5"/><path d="M16 1v5a2 2 0 0 0 2 2h5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 11h7M7.5 15h11" stroke="currentColor" stroke-opacity=".5" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="folder" viewBox="0 0 20 24"><path d="M1 6.5A1.5 1.5 0 0 1 2.5 5h5l2 2.2h8A1.5 1.5 0 0 1 19 8.7V18a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 1 18z" fill="currentColor" opacity=".9"/></symbol>
+      <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+      <symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="open" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="fold" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+      <symbol id="link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+      <symbol id="play" viewBox="0 0 24 24"><path d="M7.5 5.5v13l11-6.5z" fill="currentColor"/></symbol>
+      <symbol id="wmin" viewBox="0 0 10 10"><path d="M0 5.5h10" stroke="currentColor" stroke-width="1"/></symbol>
+      <symbol id="wmax" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" rx="1.2" fill="none" stroke="currentColor" stroke-width="1"/></symbol>
+      <symbol id="wrestore" viewBox="0 0 10 10"><rect x=".5" y="2.5" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1"/><path d="M2.5 2.5V1.3a.8.8 0 0 1 .8-.8h5.4a.8.8 0 0 1 .8.8v5.4a.8.8 0 0 1-.8.8H7.5" fill="none" stroke="currentColor" stroke-width="1"/></symbol>
+      <symbol id="wx" viewBox="0 0 10 10"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" stroke-width="1"/></symbol>
+      <symbol id="cut" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="6" cy="18" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.2 16 18 4M15.8 16 6 4"/></g></symbol>
+      <symbol id="rename" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 17h7M14 20l1-4 6-6 3 3-6 6z"/></g></symbol>
+      <symbol id="moveto" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 13h7M13 10l3 3-3 3"/></g></symbol>
+      <symbol id="copyto" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/></g></symbol>
+      <symbol id="merge" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h7v7H4zM13 14h7v7h-7z"/><path d="M7.5 10v4.5a2 2 0 0 0 2 2H13M10.5 14 13 16.5 10.5 19"/></g></symbol>
+      <symbol id="topdf" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 14h6M12.5 11.5 15 14l-2.5 2.5"/></g></symbol>
+      <symbol id="trash" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></g></symbol>
+      <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="v-card" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="4.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="2" y="9" width="12" height="4.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+      <symbol id="v-list" viewBox="0 0 16 16"><path d="M2 3.5h12M2 6.5h12M2 9.5h12M2 12.5h12" stroke="currentColor" stroke-width="1.4"/></symbol>
+      <symbol id="v-pane" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.5 2.5v11M10.8 5.5h2.2M10.8 8h2.2" stroke="currentColor" stroke-width="1.4"/></symbol>
+      <symbol id="info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.2v4M8 4.9v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+      <symbol id="props" viewBox="0 0 16 16"><rect x="2.5" y="2" width="11" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5 5.5h6M5 8h6M5 10.5h4" stroke="currentColor" stroke-width="1.4"/></symbol>
+      <symbol id="star" viewBox="0 0 24 24"><path d="M12 3.2l2.7 5.5 6 .9-4.35 4.25 1.03 6L12 17l-5.38 2.85 1.03-6L3.3 9.6l6-.9z" fill="currentColor"/></symbol>
+      <symbol id="hide" viewBox="0 0 24 24"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 4 4H6l4-4zM12 13v8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="win">
+    <div class="titlebar" id="titlebar" data-tauri-drag-region>
+      <div class="logo" data-tauri-drag-region aria-label="팔공Finder">
+        <img class="mk" src="assets/logo.png" alt="" draggable="false">
+        <span>팔공<em>Finder</em></span>
+      </div>
+      <div class="tb-drag" data-tauri-drag-region></div>
+      <div class="caps">
+        <button type="button" class="cap-b" id="btn-win-min" tabindex="-1" title="최소화" aria-label="최소화">
+          <svg><use href="#wmin"/></svg>
+        </button>
+        <button type="button" class="cap-b" id="btn-win-max" tabindex="-1" title="최대화" aria-label="최대화">
+          <svg id="win-max-icon"><use href="#wmax"/></svg>
+        </button>
+        <button type="button" class="cap-b x" id="btn-win-close" tabindex="-1" title="닫기" aria-label="닫기">
+          <svg><use href="#wx"/></svg>
+        </button>
+      </div>
+    </div>
+    <header class="topbar" data-tauri-drag-region>
+      <div class="search" id="search-box">
+        <svg width="18" height="18" class="search-ic" aria-hidden="true"><use href="#search"/></svg>
+        <div id="search-chips" class="search-chips"></div>
+        <div class="search-input-wrap">
+          <div id="ghost-layer" class="ghost-layer" aria-hidden="true"><span id="ghost-prefix" class="ghost-prefix"></span><span id="ghost-rest" class="ghost-rest"></span></div>
+          <input
+            id="search-input"
+            class="search-input"
+            type="text"
+            placeholder="문서 내용이나 파일명으로 검색 — 예: 회의록 지난주 pdf"
+            autocomplete="off"
+            spellcheck="false"
+            autofocus
+          />
+        </div>
+        <span id="results-count" class="count"></span>
+        <span id="ghost-kbd" class="kbd ghost-kbd" hidden>→</span>
+        <button id="btn-clear" class="clear-btn" type="button" hidden tabindex="-1" aria-label="검색어 지우기">
+          <svg width="16" height="16"><use href="#x"/></svg>
+        </button>
+      </div>
+      <button id="btn-settings" class="ibtn" type="button" tabindex="-1" title="설정 (Ctrl+,)" aria-label="설정">
+        <svg><use href="#gear"/></svg>
+      </button>
+    </header>
+
+    <div id="filters-bar" class="filters lite" hidden>
+      <!-- 형식은 칩 줄이 곧 조건. 창이 좁으면 칩 줄 대신 「형식: … ▾」 단추 하나(더보기 창을 엶) -->
+      <button type="button" id="btn-filter-kind" class="fbtn" tabindex="-1">형식 <b>모두</b> <svg><use href="#chev"/></svg></button>
+      <span class="kq" id="kind-quick" title="누르면 그 형식이 더해지고, 다시 누르면 빠집니다">
+        <button type="button" data-kind="" tabindex="-1">모두</button>
+        <button type="button" data-kind="hwp" tabindex="-1">한글</button>
+        <button type="button" data-kind="pdf" tabindex="-1">PDF</button>
+        <button type="button" data-kind="xlsx" tabindex="-1">엑셀</button>
+        <button type="button" data-kind="img" tabindex="-1">그림</button>
+        <button type="button" data-kind="dir" tabindex="-1">폴더</button>
+        <button type="button" class="kq-more" data-more tabindex="-1" title="확장자를 골라 찾기" aria-haspopup="true">더보기<svg><use href="#chev"/></svg></button>
+      </span>
+      <button type="button" id="btn-filter-period" class="fbtn" tabindex="-1">기간 <b>전체</b> <svg><use href="#chev"/></svg></button>
+      <button type="button" id="btn-filter-sort" class="fbtn" tabindex="-1">정렬 <b>고친 날짜 · 최신순</b> <svg><use href="#chev"/></svg></button>
+      <span class="seg" id="view-seg" title="보기 바꾸기 (Ctrl+휠)">
+        <button type="button" id="btn-view-card" tabindex="-1"><svg><use href="#v-card"/></svg>카드</button>
+        <button type="button" id="btn-view-list" tabindex="-1"><svg><use href="#v-list"/></svg>목록</button>
+      </span>
+      <button type="button" id="btn-preview-toggle" class="pvt" tabindex="-1" title="미리보기 켜기·끄기"><svg><use href="#v-pane"/></svg>미리보기</button>
+    </div>
+
+    <main class="body" id="main-body">
+      <div id="list-col" class="list-col">
+        <div id="list-scroll" class="list">
+          <section id="home-view" class="view-section"></section>
+          <section id="results-view" class="view-section" hidden></section>
+        </div>
+        <div id="selbar" class="selbar" hidden></div>
+      </div>
+      <div id="pv-split" class="split" hidden aria-hidden="true"><i></i></div>
+      <aside id="pv-pane" class="pv" hidden>
+        <div class="pv-h">
+          <div class="pv-t">
+            <span id="pv-icon" class="fi"></span>
+            <div class="pv-tt">
+              <span id="pv-name" class="nm"></span>
+              <button type="button" id="pv-loc" class="pv-loc" tabindex="-1" title="폴더 열기"><bdi></bdi></button>
+              <span id="pv-info" class="pv-info"></span>
+            </div>
+            <button type="button" id="btn-pv-close" class="ibtn pv-close" tabindex="-1" title="미리보기 닫기" aria-label="미리보기 닫기">
+              <svg><use href="#x"/></svg>
+            </button>
+          </div>
+          <div class="pv-a">
+            <button type="button" id="btn-pv-mode" class="btn" tabindex="-1" hidden><span>글자로 보기</span></button>
+            <span id="pv-find" class="find" hidden>
+              <span id="pv-find-text">문서 내 찾기 0/0</span>
+              <button type="button" id="btn-pv-prev" class="ibtn" tabindex="-1" title="이전 일치" aria-label="이전 일치"><svg><use href="#up"/></svg></button>
+              <button type="button" id="btn-pv-next" class="ibtn" tabindex="-1" title="다음 일치" aria-label="다음 일치"><svg><use href="#chev"/></svg></button>
+            </span>
+          </div>
+        </div>
+        <div id="pv-ocr-notice" class="notice pv-ocr-notice" hidden></div>
+        <div id="pv-body" class="pv-b"></div>
+      </aside>
+    </main>
+
+    <footer id="statusbar" class="status busy">
+      <span id="status-dot" class="dot"></span>
+      <span id="status-text" class="status-text">주요 폴더 훑는 중 · 파일 0개</span>
+      <span id="status-bar" class="bar" hidden><i id="status-bar-fill"></i></span>
+      <button type="button" id="btn-status-pause" class="ibtn status-pause" hidden tabindex="-1" title="색인 일시정지" aria-label="색인 일시정지">
+        <svg><use href="#pause"/></svg>
+      </button>
+      <span id="status-slow" class="status-slow" hidden></span>
+      <span id="sel-info" class="sel-info" hidden></span>
+      <span class="sp"></span>
+      <span class="keys">
+        <span><span class="kbd">↑</span><span class="kbd">↓</span> 이동</span>
+        <span><span class="kbd">Enter</span> 열기</span>
+        <span><span class="kbd">Ctrl</span><span class="kbd">Enter</span> 폴더 열기</span>
+        <span><span class="kbd">Ctrl</span><span class="kbd">C</span> 파일 복사</span>
+        <span><span class="kbd">Esc</span> 창 닫기</span>
+      </span>
+    </footer>
+
+    <div id="search-pop" class="pop search-pop" hidden></div>
+    <div id="filter-pop" class="pop filter-pop" hidden></div>
+    <div id="ctx-menu" class="menu" hidden></div>
+    <div id="settings-dim" class="dim" hidden></div>
+    <div id="settings-modal" class="modal" hidden role="dialog" aria-modal="true" aria-label="설정"></div>
+    <div id="lic-dim" class="dim" hidden></div>
+    <div id="lic-modal" class="modal lic-modal" hidden role="dialog" aria-modal="true" aria-label="오픈소스 라이선스"></div>
+    <div id="undo-bar" class="undo-bar" hidden></div>
+    <div id="info-dim" class="info-dim" hidden></div>
+    <div id="info-modal" class="info" hidden role="dialog" aria-modal="true" aria-label="파일 정보"></div>
+    <div id="confirm-dim" class="confirm-dim" hidden></div>
+    <div id="confirm-modal" class="confirm-modal" hidden role="alertdialog" aria-modal="true"></div>
+  </div>
+
+  <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

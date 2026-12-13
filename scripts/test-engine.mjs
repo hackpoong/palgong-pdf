@@ -826,5 +826,243 @@ const styledSpec = (marks, extra = {}) => Object.assign({
 }
 
 await checkGwanoe(ok);
+
+{
+  // 넓은 마스킹 위치 보정 검증 (synthetic PDF 변형 x 부분/전체 마스킹 + 폴백)
+  const extractGlyphs = (bytes, spaces = true) => {
+    const doc = new mupdf.PDFDocument(bytes);
+    const page = doc.loadPage(0);
+    const text = page.toStructuredText('preserve-whitespace,inhibit-spaces,ignore-actualtext');
+    const glyphs = [];
+    try {
+      text.walk({
+        onChar(ch, origin, face, _size, quad) {
+          try { if (spaces || ch.trim()) glyphs.push({ ch, origin, font: face.getName(), quad }); }
+          finally { face.destroy(); }
+        }
+      });
+    } finally {
+      text.destroy();
+      page.destroy();
+      doc.destroy();
+    }
+    return glyphs;
+  };
+  const quadDelta = (a, b) => Math.max(...a.quad.map((v, i) => Math.abs(v - b.quad[i])));
+
+  const makeVariantPdf = (kind, mode) => {
+    const seed = makeTextPdf([{ lines: [] }]);
+    const doc = new mupdf.PDFDocument(seed);
+    const page = doc.loadPage(0);
+    const pageObj = page.getObject();
+    const isSimple = kind === 'simple';
+    const pdfFont = isSimple ? new mupdf.Font('Helvetica') : new mupdf.Font('Pretendard', FONT);
+    try {
+      const fRef = isSimple ? doc.addSimpleFont(pdfFont, 'Latin') : doc.addFont(pdfFont);
+      if (kind === 'vertical') fRef.put('Encoding', doc.newName('Identity-V'));
+      else if (kind === 'cmapStream') {
+        const cmap = '/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n' +
+          '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n' +
+          '/CMapName /Custom-H def /CMapType 1 def 1 begincodespacerange <0000> <FFFF> endcodespacerange\n' +
+          '1 begincidrange <0000> <FFFF> 0 endcidrange\nendcmap CMapName currentdict /CMap defineresource pop end end\n';
+        const cdict = doc.newDictionary();
+        cdict.put('Type', doc.newName('CMap'));
+        cdict.put('CMapName', doc.newName('Custom-H'));
+        fRef.put('Encoding', doc.addStream(cmap, cdict));
+      }
+      const res = doc.newDictionary(), fonts = doc.newDictionary();
+      fonts.put('F1', fRef);
+      res.put('Font', fonts);
+
+      const sample = isSimple ? 'Tel 010-1234-5678 hon@example.com' : '홍길동 010-1234-5678 hon@example.com';
+      const hexOf = ch => (isSimple ? ch.charCodeAt(0) : pdfFont.encodeCharacter(ch.codePointAt(0)))
+        .toString(16).padStart(isSimple ? 2 : 4, '0');
+      const escLit = s => '(' + s.replace(/[()\\]/g, m => '\\' + m) + ')';
+      const codes = [...sample].map(hexOf);
+      const pieces = codes.map(c => '<' + c + '>');
+      const adv = ch => 14 * (isSimple ? 0.55 : pdfFont.advanceGlyph(pdfFont.encodeCharacter(ch.codePointAt(0)), 0)) * 0.86;
+
+      let textBody = '';
+      if (mode === 'Tj') textBody = '<' + codes.join('') + '> Tj';
+      else if (mode === 'TJ') textBody = '[' + pieces.slice(0, 7).join(' ') + ' -32 ' + pieces.slice(7, 14).join(' ') + ' 25 ' + pieces.slice(14).join(' ') + '] TJ';
+      else if (mode === 'Td') {
+        textBody = [...sample].map((ch, i) => {
+          const dx = i ? adv(sample[i - 1]) + 0.12 : 0;
+          return dx.toFixed(4) + ' 0 Td ' + pieces[i] + ' Tj';
+        }).join('\n');
+      } else if (mode === 'Mixed') {
+        const half = Math.floor(pieces.length / 2);
+        let xShift = 0;
+        for (let i = 0; i < half; i++) xShift += adv(sample[i]) + 0.12;
+        textBody = '[' + pieces.slice(0, 4).join(' ') + ' -20 ' + pieces.slice(4, half).join(' ') + '] TJ\n' +
+          xShift.toFixed(4) + ' 0 Td <' + codes.slice(half).join('') + '> Tj';
+      } else if (mode === 'Quote') textBody = "18 TL\n<" + codes.join('') + "> '";
+      else if (mode === 'DQuote') textBody = '18 TL\n0.2 0.1 <' + codes.join('') + '> "';
+      else if (mode === 'TwTcTz') textBody = '0.6 Tw 0.18 Tc 82 Tz\n<' + codes.join('') + '> Tj';
+      else if (mode === 'TjLiteral') textBody = escLit(sample) + ' Tj';
+      else if (mode === 'TJLiteral') textBody = '[ ' + escLit(sample.slice(0, 12)) + ' -28 ' + escLit(sample.slice(12)) + ' ] TJ';
+      else if (mode === 'QuoteLiteral') textBody = '18 TL\n' + escLit(sample) + " '";
+      else if (mode === 'DQuoteLiteral') textBody = '18 TL\n0.2 0.1 ' + escLit(sample) + ' "';
+      else textBody = '<' + codes.join('') + '> Tj';
+
+      const btPos = kind === 'vertical' ? '100 720' : '50 180';
+      const streamOps = 'BT /F1 14 Tf 86 Tz 0.12 Tc 1 0 0 1 ' + btPos + ' Tm\n' + textBody + '\nET\n';
+
+      if (mode === 'Form') {
+        const fdict = doc.newDictionary();
+        fdict.put('Subtype', doc.newName('Form'));
+        fdict.put('BBox', [0, 0, 595, 842]);
+        fdict.put('Resources', res);
+        const xobj = doc.newDictionary();
+        xobj.put('FX', doc.addStream(streamOps, fdict));
+        const outer = doc.newDictionary();
+        outer.put('XObject', xobj);
+        pageObj.put('Resources', outer);
+        pageObj.put('Contents', doc.addStream('q /FX Do Q', doc.newDictionary()));
+      } else if (mode === 'MultiStream') {
+        pageObj.put('Resources', res);
+        const arr = doc.newArray();
+        const hdrHex = [...'제목'].map(hexOf).join('');
+        arr.push(doc.addStream('BT /F1 14 Tf 1 0 0 1 50 220 Tm <' + hdrHex + '> Tj ET\n', doc.newDictionary()));
+        arr.push(doc.addStream(streamOps, doc.newDictionary()));
+        pageObj.put('Contents', arr);
+      } else if (mode === 'InlineImage') {
+        pageObj.put('Resources', res);
+        const bi = 'q 10 0 0 10 20 20 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x80 EI Q\n';
+        pageObj.put('Contents', doc.addStream(bi + streamOps, doc.newDictionary()));
+      } else {
+        pageObj.put('Resources', res);
+        pageObj.put('Contents', doc.addStream(streamOps, doc.newDictionary()));
+      }
+      const buf = doc.saveToBuffer('compress=yes');
+      try { return buf.asUint8Array().slice(); } finally { buf.destroy(); }
+    } finally {
+      pdfFont.destroy();
+      page.destroy();
+      doc.destroy();
+    }
+  };
+
+  const verifyLinePositions = (origGlyphs, savedGlyphs, expected, label) => {
+    const remaining = [...savedGlyphs];
+    let okMatch = true;
+    for (let i = 0; i < expected.length; i++) {
+      const ch = expected[i];
+      if (ch === '\0') continue;
+      const from = origGlyphs[i];
+      const sub = ch === '*' || ch === '○';
+      const idx = remaining.findIndex(to => to.ch === ch && (sub
+        ? Math.hypot(from.origin[0] - to.origin[0], from.origin[1] - to.origin[1]) <= 0.5
+        : to.font === from.font && quadDelta(from, to) <= 0.5));
+      if (idx < 0) { okMatch = false; break; }
+      remaining.splice(idx, 1);
+    }
+    ok(okMatch && remaining.length === 0, label, remaining.length ? 'extra=' + remaining.map(g => g.ch).join('') : '');
+  };
+
+  const compensableCases = [
+    ['cid', 'Tj'],
+    ['cid', 'TJ'],
+    ['cid', 'Td'],
+    ['cid', 'Mixed'],
+    ['cid', 'Quote'],
+    ['cid', 'DQuote'],
+    ['cid', 'TwTcTz'],
+    ['cid', 'Form'],
+    ['cid', 'MultiStream'],
+    ['simple', 'TjLiteral'],
+    ['simple', 'TJLiteral'],
+    ['simple', 'QuoteLiteral'],
+    ['simple', 'DQuoteLiteral']
+  ];
+
+  const vEng = createEngine(mupdf);
+  for (const [idxCase, [kind, mode]] of compensableCases.entries()) {
+    const srcId = 'MC' + idxCase;
+    const bytes = makeVariantPdf(kind, mode);
+    vEng.addSource(srcId, { bytes, kind: 'pdf' });
+    const pi = vEng.pageInfo({ src: srcId, idx: 0 });
+    const fSpec = { phone: true, email: true, literal: kind === 'cid' ? { text: '홍길동' } : undefined, maskRuns: true };
+    const hits = findText(pi, fSpec);
+    const origAll = extractGlyphs(bytes, false);
+    const expectedLine = (kind === 'simple' ? 'Tel010-1234-5678hon@example.com' : '홍길동010-1234-5678hon@example.com');
+    const origLine = mode === 'MultiStream' ? origAll.filter(g => g.ch !== '제' && g.ch !== '목') : origAll;
+    ok(origLine.map(g => g.ch).join('') === expectedLine, `synth baseline ${kind}/${mode}`);
+
+    for (const [range, shape, expectStr] of [
+      ['partial', 'fill', (kind === 'simple' ? 'Tel010-\x00\x00\x00\x00-5678ho\x00@example.com' : '홍\x00\x00010-\x00\x00\x00\x00-5678ho\x00@example.com')],
+      ['partial', 'text', (kind === 'simple' ? 'Tel010-****-5678ho*@example.com' : '홍○○010-****-5678ho*@example.com')],
+      ['all', 'text', (kind === 'simple' ? 'Tel***-****-****hon@example.com' : '○○○***-****-****hon@example.com')]
+    ]) {
+      // all + email would mask email too; keep email partial only for all-separator check by passing only phone+literal for 'all'
+      const hitsUse = range === 'all' ? hits.filter(h => h.type !== 'email') : hits;
+      const marks = hitsUse.map(h => {
+        const g = h.mask[range];
+        return {
+          type: 'mask', shape, rects: shape === 'text' ? g.textRects : g.fillRects,
+          replacement: shape === 'text' ? g.replacement : undefined, fullRects: h.mask.all.fillRects,
+          color: [0, 0, 0], bg: [1, 1, 1], textColor: [0, 0, 0]
+        };
+      });
+      const { bytes: out } = vEng.jobSave({
+        sources: [{ id: srcId, kind: 'pdf', bytes }],
+        main: srcId,
+        font: FONT,
+        pages: [{ id: 'p0', src: srcId, idx: 0, marks }]
+      });
+      const outGlyphs = extractGlyphs(out, false);
+      const outLine = mode === 'MultiStream' ? outGlyphs.filter(g => g.ch !== '제' && g.ch !== '목') : outGlyphs;
+      verifyLinePositions(origLine, outLine, expectStr, `compensate ${kind}/${mode} ${range}-${shape}`);
+    }
+    vEng.dropSource(srcId);
+  }
+
+  // 비보정 폴백 검증 (Identity-V, non-Identity-H CMap 스트림, 인라인 이미지 BI): 남길 글자 포함 0자 남김
+  for (const [idxFb, [kind, mode]] of [
+    ['vertical', 'Tj'],
+    ['cmapStream', 'Tj'],
+    ['cid', 'InlineImage']
+  ].entries()) {
+    const srcId = 'FB' + idxFb;
+    const bytes = makeVariantPdf(kind, mode);
+    vEng.addSource(srcId, { bytes, kind: 'pdf' });
+    const pi = vEng.pageInfo({ src: srcId, idx: 0 });
+    let hits = findText(pi, { phone: true, email: true, maskRuns: true });
+    if (kind === 'vertical' && !hits.length) {
+      const charRects = [];
+      for (let i = 0; i < pi.chars.length; i++) {
+        if (/\S/.test(pi.chars[i])) charRects.push(Array.from(pi.rects.subarray(i * 4, i * 4 + 4)));
+      }
+      // skip '홍','길','동' (first 3 non-space glyphs), take remaining target glyphs individually
+      const targets = charRects.slice(3);
+      hits = [{
+        mask: {
+          partial: { textRects: targets.slice(4, 8), fillRects: targets.slice(4, 8), replacement: [{ text: '****', x: targets[4][0], y: targets[4][3], dx: 1, dy: 0, size: 12, width: 20 }] },
+          all: { fillRects: targets }
+        }
+      }];
+    }
+    ok(hits.length > 0, `fallback baseline ${kind}/${mode} has hits`);
+    for (const shape of ['fill', 'text']) {
+      const marks = hits.map(h => ({
+        type: 'mask', shape,
+        rects: shape === 'text' ? h.mask.partial.textRects : h.mask.partial.fillRects,
+        replacement: shape === 'text' ? h.mask.partial.replacement : undefined,
+        fullRects: h.mask.all.fillRects,
+        color: [0, 0, 0], bg: [1, 1, 1], textColor: [0, 0, 0]
+      }));
+      const { bytes: out } = vEng.jobSave({
+        sources: [{ id: srcId, kind: 'pdf', bytes }],
+        main: srcId,
+        font: FONT,
+        pages: [{ id: 'p0', src: srcId, idx: 0, marks }]
+      });
+      const remainingText = textOf(out)[0].replace(/\s+/g, '');
+      ok(remainingText === '홍길동', `fallback ${kind}/${mode} ${shape} removes 100% of match`, remainingText);
+    }
+    vEng.dropSource(srcId);
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

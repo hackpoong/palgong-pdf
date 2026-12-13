@@ -397,6 +397,67 @@ export class PageGrid {
     return false;
   }
 
+  // 썸네일·페이지 보기에서 화살표로 앞뒤 쪽(페이지 보기의 ↑↓는 한 줄씩). Shift를 누르면 고른 범위를 넓힌다.
+  keyStep(dx, dy, shift) {
+    const t = this.tab, pages = t.model.pages, n = pages.length;
+    if (!n || this.pending || !this.el.clientWidth) return false;
+    const cols = this.side ? 1 : this.metrics().cols;
+    const from = clamp(t.cur, 0, n - 1);
+    return this.keyGo(clamp(from + (dy ? dy * cols : dx), 0, n - 1), shift);
+  }
+
+  // Home·End·PageUp·PageDown: 처음·끝 쪽, 한 화면만큼
+  keyJump(kind, shift) {
+    const t = this.tab, n = t.model.pages.length;
+    if (!n || this.pending || !this.el.clientWidth) return false;
+    const from = clamp(t.cur, 0, n - 1);
+    const idx = kind === 'home' ? 0 : kind === 'end' ? n - 1 : from + (kind === 'down' ? 1 : -1) * this.screenStep();
+    return this.keyGo(clamp(idx, 0, n - 1), shift);
+  }
+
+  // 한 화면에 보이는 칸 수. 옆 썸네일은 높이가 제각각이라 지금 쪽 높이로 어림한다
+  screenStep() {
+    const H = this.el.clientHeight, m = this.m || this.metrics();
+    if (!this.side) return Math.max(1, Math.floor(H / (m.ch + m.gy))) * m.cols;
+    const p = this.tab.model.pages[this.tab.cur], i = p ? this.slotOf.get(p.id) : undefined;
+    const rh = i !== undefined && this.rects[i] ? this.rects[i].h : 150;
+    return Math.max(1, Math.floor(H / (rh + m.gy)));
+  }
+
+  // Ctrl+화살표: 고른 쪽을 앞뒤로 옮긴다(되돌리기 가능). 떨어져 있던 쪽은 한데 모인다
+  keyMove(dx, dy) {
+    const t = this.tab, pages = t.model.pages, n = pages.length;
+    if (!n || this.pending || !this.el.clientWidth) return false;
+    const ids = t.sel.size ? pages.filter(p => t.sel.has(p.id)).map(p => p.id) : [pages[clamp(t.cur, 0, n - 1)].id];
+    const cols = this.side ? 1 : this.metrics().cols;
+    const first = pages.findIndex(p => p.id === ids[0]);
+    const index = clamp(first + (dy ? dy * cols : dx), 0, n - ids.length);
+    const cur = pages[clamp(t.cur, 0, n - 1)].id;
+    const curId = ids.includes(cur) ? cur : ids[0];
+    t.move(ids, index);
+    if (!t.sel.size) t.setSel(ids);
+    const idx = t.indexOf(curId);
+    t.setCur(idx, this.side ? undefined : 'grid');
+    this.ensureVisible(idx);
+    return true;
+  }
+
+  keyGo(idx, shift) {
+    const t = this.tab, pages = t.model.pages, n = pages.length;
+    const from = clamp(t.cur, 0, pages.length - 1);
+    if (shift) {
+      if (this.anchor == null || this.anchor >= n) this.anchor = from;
+      const a = Math.min(this.anchor, idx), b = Math.max(this.anchor, idx);
+      t.setSel(pages.slice(a, b + 1).map(p => p.id));
+    } else {
+      this.anchor = idx;
+      t.setSel([pages[idx].id]);
+    }
+    t.setCur(idx, this.side ? undefined : 'grid');
+    this.ensureVisible(idx);
+    return true;
+  }
+
   ensureVisible(index) {
     const p = this.tab.model.pages[index];
     if (!p || !this.el.clientWidth) return;

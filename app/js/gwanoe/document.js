@@ -6,6 +6,7 @@ import { editTravelInput, editTravelOrganization } from './input.js';
 import { exportTravel } from './export.js';
 import { TITLE } from './layout.js';
 import { buildSheet, rememberTrip } from './model.js';
+import { telemetry } from '../telemetry.js';
 
 const annotations = new Set(['stamp', 'ink', 'text', 'textedit', 'note', 'hl', 'ul', 'st', 'shape', 'mask']);
 const isSheet = key => key?.startsWith('sheet:');
@@ -63,7 +64,10 @@ function readState(state) {
 
 export async function restoreTravelDocument(tab) {
   const state = await tab.engine.call('gwanoeExport', { src: tab.mainSrc });
-  if (!state || tab.disposed || tab.engine.dead) return false;
+  if (!state || tab.disposed || tab.engine.dead) {
+    if (state) telemetry?.metric('use', 'gwanoe.restore.cancel');
+    return false;
+  }
   const trip = readState(state);
   const result = await render(trip);
   if (tab.disposed || tab.engine.dead) return false;
@@ -85,6 +89,7 @@ export async function restoreTravelDocument(tab) {
   tab.model = { ...tab.model, pages };
   const known = [...result.pages.map(page => page.key), ...Object.values(byId).filter(isAttachment)];
   attach(tab, { trip, byId, known, layout: layoutByKey(result.pages) });
+  telemetry?.metric('use', 'gwanoe.restore.done');
   return true;
 }
 

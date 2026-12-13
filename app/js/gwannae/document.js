@@ -6,6 +6,7 @@ import { GwannaeOverlay } from './document-overlay.js';
 import { pdfPaths, readReports } from './input.js';
 import { unpackPdfState } from './pdf-state.js';
 import { exportGwannae } from './export.js';
+import { telemetry } from '../telemetry.js';
 
 let statementFonts;
 export function fontBytes() {
@@ -160,7 +161,10 @@ const marksFor = marks => Array.isArray(marks) ? marks.filter(mark =>
 
 export async function restoreGwannaeDocument(tab) {
   const exported = await tab.engine.call('gwannaeExport', { src: tab.mainSrc });
-  if (!exported || tab.engine.dead) return false;
+  if (!exported || tab.engine.dead) {
+    if (exported) telemetry?.metric('use', 'gwannae.restore.cancel');
+    return false;
+  }
   const { state, files } = exported;
   const { data, settings, record } = unpackPdfState(state, files);
   const session = new GwannaeSession(data, { settings, record });
@@ -210,6 +214,7 @@ export async function restoreGwannaeDocument(tab) {
   tab.emit('model');
   showDocument(tab, false);
   tab.app.updateTab(tab);
+  telemetry?.metric('use', 'gwannae.restore.done');
   return true;
 }
 

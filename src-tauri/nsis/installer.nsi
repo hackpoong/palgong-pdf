@@ -73,6 +73,7 @@ ${StrLoc}
 
 Var PassiveMode
 Var UpdateMode
+Var CmdUpdate
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
@@ -83,6 +84,20 @@ Var InstalledAction
 Var CloseLabel
 Var CloseAttempts
 Var QuitSent
+Var LatestInstalledVersion
+Var LatestStatusShown
+; [팔공 업무도구] 설치 구성 요소 (1=설치). 고른 값은 제거 정보 키에 남겨 업데이트 때 그대로 쓴다.
+Var CompPdf
+Var CompAuto
+Var CompDefault
+Var CompFinder
+Var CompDesktop
+Var CompShown
+Var CompPdfBox
+Var CompAutoBox
+Var CompDefaultBox
+Var CompFinderBox
+Var CompDesktopBox
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -179,7 +194,7 @@ Page custom PageInstalled PageLeaveInstalled
 ; 1. Welcome Page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfInstalledOrPassive
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeShow
-!define MUI_WELCOMEPAGE_TEXT "안녕하세요,$\r$\n대구시 어딘가에서 근무하고 있는 동료 공무원입니다.$\r$\n$\r$\nPDF 편집이 너무 귀찮아서 한달동안 만들었습니다.$\r$\n아마 저만 귀찮았던 건 아닐 거라 공유해 봅니다.$\r$\n$\r$\n어떤 문서도 PC 밖으로 나가지 않습니다.$\r$\n시중에 있는 어떤 PDF편집툴보다 빠르고 가볍습니다. (10MB미만)$\r$\n$\r$\n부디 유용하게 사용하시고,$\r$\n조금이라도 일찍 퇴근하시길 바랍니다."
+!define MUI_WELCOMEPAGE_TEXT "안녕하세요,$\r$\n대구시 어딘가에서 근무하고 있는 동료 공무원입니다.$\r$\n$\r$\nPDF 편집이 너무 귀찮아서 한달동안 만들었습니다.$\r$\n아마 저만 귀찮았던 건 아닐 거라 공유해 봅니다.$\r$\n$\r$\n어떤 문서도 PC 밖으로 나가지 않습니다.$\r$\n시중에 있는 어떤 PDF편집툴보다 빠르고 가볍습니다. (약 12MB)$\r$\n$\r$\n부디 유용하게 사용하시고,$\r$\n조금이라도 일찍 퇴근하시길 바랍니다."
 !insertmacro MUI_PAGE_WELCOME
 
 ; [팔공PDF] 시작 화면 본문 칸 폭을 배율에 맞춰 368px(창 오른쪽 끝 가까이)까지 넓힌다.
@@ -447,6 +462,204 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfInstalledOrPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
+; [팔공 업무도구] 5-1. 구성 요소 고르기 (기본은 모두 선택)
+;   ☑ 팔공PDF
+;     ㄴ☑ 대구시 공무원용 업무자동화 도구(beta)
+;     ㄴ☑ 팔공PDF를 기본 프로그램으로
+;   ☑ 팔공Finder
+Page custom PageComponents PageComponentsLeave
+
+!macro SetLnkAumid shortcut aumid
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+    ${If} $1 P<> 0
+      ${IPersistFile::Load} $1 '("${shortcut}", ${STGM_READWRITE})'
+      ${IUnknown::QueryInterface} $0 '("${IID_IPropertyStore}",.r2)'
+      ${If} $2 P<> 0
+        System::Call 'Oleaut32::SysAllocString(w "${aumid}") i.r3'
+        System::Call '*${SYSSTRUCT_PROPERTYKEY}(${PKEY_AppUserModel_ID})p.r4'
+        System::Call '*${SYSSTRUCT_PROPVARIANT}(${VT_BSTR},,&i4 $3)p.r5'
+        ${IPropertyStore::SetValue} $2 '($4,$5)'
+        System::Call 'Oleaut32::SysFreeString($3)'
+        System::Free $4
+        System::Free $5
+        ${IPropertyStore::Commit} $2 ""
+        ${IUnknown::Release} $2 ""
+        ${IPersistFile::Save} $1 '("${shortcut}",1)'
+      ${EndIf}
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
+!macroend
+
+; 지난 설치에서 고른 값(없으면 모두 1)
+Function ReadComponents
+  ReadRegDWORD $CompPdf SHCTX "${UNINSTKEY}" "CompPdf"
+  ${IfThen} $CompPdf == "" ${|} StrCpy $CompPdf 1 ${|}
+  ReadRegDWORD $CompAuto SHCTX "${UNINSTKEY}" "CompAuto"
+  ${IfThen} $CompAuto == "" ${|} StrCpy $CompAuto 1 ${|}
+  ReadRegDWORD $CompFinder SHCTX "${UNINSTKEY}" "CompFinder"
+  ${IfThen} $CompFinder == "" ${|} StrCpy $CompFinder 1 ${|}
+  ReadRegDWORD $CompDesktop SHCTX "${UNINSTKEY}" "CompDesktop"
+  ${IfThen} $CompDesktop == "" ${|} StrCpy $CompDesktop 1 ${|}
+  StrCpy $CompDefault 1
+FunctionEnd
+
+!macro RemoveOwnDesktopShortcut lnk
+  ${If} ${FileExists} "${lnk}"
+    !insertmacro IsShortcutTarget "${lnk}" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $0
+    ${If} $0 = 1
+      !insertmacro UnpinShortcut "${lnk}"
+      Delete "${lnk}"
+    ${ElseIf} $OldMainBinaryName != ""
+      !insertmacro IsShortcutTarget "${lnk}" "$INSTDIR\$OldMainBinaryName"
+      Pop $0
+      ${If} $0 = 1
+        !insertmacro UnpinShortcut "${lnk}"
+        Delete "${lnk}"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Function PageComponents
+  ${If} ${Silent}
+  ${OrIf} $CmdUpdate = 1
+  ${OrIf} $PassiveMode = 1
+    Abort
+  ${EndIf}
+  Call ReadComponents
+  StrCpy $CompShown 1
+  !insertmacro MUI_HEADER_TEXT "구성 요소 선택" "설치할 프로그램을 고르세요. 나중에 다시 설치해서 바꿀 수 있습니다."
+  nsDialogs::Create 1018
+  Pop $0
+  ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
+
+  ${NSD_CreateCheckbox} 0 4u 100% 12u "팔공PDF"
+  Pop $CompPdfBox
+  ${NSD_CreateLabel} 13u 17u 95% 10u "PDF 보기·편집·변환"
+  Pop $0
+  SetCtlColors $0 808080 transparent
+  ${NSD_CreateCheckbox} 13u 31u 95% 12u "대구시 공무원용 업무자동화 도구(beta)"
+  Pop $CompAutoBox
+  ${NSD_CreateCheckbox} 13u 46u 95% 12u "팔공PDF를 기본 프로그램으로"
+  Pop $CompDefaultBox
+  ${NSD_CreateCheckbox} 0 70u 100% 12u "팔공Finder"
+  Pop $CompFinderBox
+  ${NSD_CreateLabel} 13u 83u 95% 10u "PC의 문서를 내용으로 찾기"
+  Pop $0
+  SetCtlColors $0 808080 transparent
+  ${NSD_CreateCheckbox} 0 100u 100% 12u "바탕 화면에 바로가기 만들기"
+  Pop $CompDesktopBox
+
+  ${If} $CompPdf = 1
+    ${NSD_Check} $CompPdfBox
+  ${EndIf}
+  ${If} $CompAuto = 1
+    ${NSD_Check} $CompAutoBox
+  ${EndIf}
+  ${If} $CompDefault = 1
+    ${NSD_Check} $CompDefaultBox
+  ${EndIf}
+  ${If} $CompFinder = 1
+    ${NSD_Check} $CompFinderBox
+  ${EndIf}
+  ${If} $CompDesktop = 1
+    ${NSD_Check} $CompDesktopBox
+  ${EndIf}
+  ${NSD_OnClick} $CompPdfBox CompOnClick
+  ${NSD_OnClick} $CompFinderBox CompOnClick
+  Call CompRefresh
+  nsDialogs::Show
+FunctionEnd
+
+; 팔공PDF를 끄면 아래 두 항목도 끄고 흐리게. 둘 다 끄면 「다음」을 막는다.
+Function CompOnClick
+  Pop $0
+  Call CompRefresh
+FunctionEnd
+
+Function CompRefresh
+  ${NSD_GetState} $CompPdfBox $1
+  ${NSD_GetState} $CompFinderBox $2
+  ${If} $1 == ${BST_CHECKED}
+    EnableWindow $CompAutoBox 1
+    EnableWindow $CompDefaultBox 1
+  ${Else}
+    ${NSD_Uncheck} $CompAutoBox
+    ${NSD_Uncheck} $CompDefaultBox
+    EnableWindow $CompAutoBox 0
+    EnableWindow $CompDefaultBox 0
+  ${EndIf}
+  GetDlgItem $3 $HWNDPARENT 1
+  ${If} $1 == ${BST_CHECKED}
+  ${OrIf} $2 == ${BST_CHECKED}
+    EnableWindow $3 1
+  ${Else}
+    EnableWindow $3 0
+  ${EndIf}
+FunctionEnd
+
+Function PageComponentsLeave
+  ${NSD_GetState} $CompPdfBox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $CompPdf 1
+  ${Else}
+    StrCpy $CompPdf 0
+  ${EndIf}
+  ${NSD_GetState} $CompAutoBox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $CompAuto 1
+  ${Else}
+    StrCpy $CompAuto 0
+  ${EndIf}
+  ${NSD_GetState} $CompDefaultBox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $CompDefault 1
+  ${Else}
+    StrCpy $CompDefault 0
+  ${EndIf}
+  ${NSD_GetState} $CompFinderBox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $CompFinder 1
+  ${Else}
+    StrCpy $CompFinder 0
+  ${EndIf}
+  ${NSD_GetState} $CompDesktopBox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $CompDesktop 1
+  ${Else}
+    StrCpy $CompDesktop 0
+  ${EndIf}
+FunctionEnd
+
+; 팔공Finder 바로가기 (시작 메뉴·바탕 화면). 업데이트로 처음 넘어온 경우에도 한 번은 만든다.
+Function CreateFinderShortcuts
+  ${If} $NoShortcutMode = 1
+    Return
+  ${EndIf}
+  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "FinderShortcutDone"
+  ${If} $0 != 1
+  ${OrIf} $CompShown = 1
+    CreateShortcut "$SMPROGRAMS\팔공Finder.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "--app finder" "$INSTDIR\finder.ico" 0
+    !insertmacro SetLnkAumid "$SMPROGRAMS\팔공Finder.lnk" "kr.palgongpdf.finder"
+  ${EndIf}
+  ${If} $CompDesktop = 1
+    ${If} $0 != 1
+    ${OrIf} $CompShown = 1
+    ${OrIf} $UpdateMode = 1
+      CreateShortcut "$DESKTOP\팔공Finder.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "--app finder" "$INSTDIR\finder.ico" 0
+      !insertmacro SetLnkAumid "$DESKTOP\팔공Finder.lnk" "kr.palgongpdf.finder"
+    ${EndIf}
+  ${Else}
+    !insertmacro RemoveOwnDesktopShortcut "$DESKTOP\팔공Finder.lnk"
+  ${EndIf}
+  WriteRegDWORD SHCTX "${UNINSTKEY}" "FinderShortcutDone" 1
+FunctionEnd
+
 ; 6. Start menu shortcut page
 Var AppStartMenuFolder
 !if "${STARTMENUFOLDER}" != ""
@@ -468,17 +681,40 @@ Page custom PageClosePalgong PageLeaveClosePalgong
 !define MUI_FINISHPAGE_NOAUTOCLOSE
 ; [팔공PDF] 마침 화면: 기본 체크된 「팔공PDF 실행」과 기본 해제된 「기본 PDF 뷰어로 설정」을 둔다.
 !define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_TEXT "팔공PDF 실행"
+!define MUI_FINISHPAGE_RUN_TEXT "지금 실행"
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
-!define MUI_FINISHPAGE_SHOWREADME
-!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "기본 PDF 뷰어로 설정"
-!define MUI_FINISHPAGE_SHOWREADME_FUNCTION SetDefaultPdf
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE FinishLeave
 !insertmacro MUI_PAGE_FINISH
 
+Function FinishShow
+  ${If} $CompFinder = 1
+    ${NSD_SetText} $mui.FinishPage.Run "지금 팔공Finder 실행"
+  ${Else}
+    ${NSD_SetText} $mui.FinishPage.Run "지금 팔공PDF 실행"
+  ${EndIf}
+  ${If} $LatestInstalledVersion != ""
+    ${NSD_SetText} $mui.FinishPage.Text "최신 버전 $LatestInstalledVersion으로 설치했어요.$\r$\n$\r$\n설치 마법사를 닫으려면 [마침]을 누르세요."
+  ${EndIf}
+FunctionEnd
+
+; [팔공 업무도구] Finder를 골랐으면 Finder 창(첫 색인이 바로 보이게), 아니면 팔공PDF
 Function RunMainBinary
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  ${If} $CompFinder = 1
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--app finder"
+  ${Else}
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  ${EndIf}
+FunctionEnd
+
+; 구성 요소에서 「팔공PDF를 기본 프로그램으로」를 골랐으면 마칠 때 Windows 기본 앱 설정을 연다
+Function FinishLeave
+  ${If} $CompShown = 1
+  ${AndIf} $CompPdf = 1
+  ${AndIf} $CompDefault = 1
+    Call SetDefaultPdf
+  ${EndIf}
 FunctionEnd
 
 ; [팔공PDF] 마침 화면에서 「기본 PDF 뷰어로 설정」이 체크된 경우 --set-default를 실행한다.
@@ -700,6 +936,7 @@ Function .onInit
   ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
+    StrCpy $CmdUpdate 1
   ${EndIf}
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
@@ -919,6 +1156,24 @@ Function PollPalgongExit
   ${EndIf}
 FunctionEnd
 
+!macro RunIndexSvcElevated args
+  ClearErrors
+  StrCpy $8 "${args}"
+  System::Call '*(i 60, i 0x440, p $HWNDPARENT, w "runas", w "$INSTDIR\PalgongIndexSvc.exe", w r8, w "$INSTDIR", i 0, p 0, p 0, p 0, p 0, i 0, p 0, p 0) p.r1'
+  ${If} $1 P<> 0
+    System::Call 'shell32::ShellExecuteExW(p r1) i.r0'
+    ${If} $0 != 0
+      System::Call '*$1(i, i, p, p, p, p, p, i, p, p, p, p, i, p, p.r3)'
+      ${If} $3 P<> 0
+        System::Call 'kernel32::WaitForSingleObject(p r3, i 30000)'
+        System::Call 'kernel32::CloseHandle(p r3)'
+      ${EndIf}
+    ${EndIf}
+    System::Free $1
+  ${EndIf}
+  ClearErrors
+!macroend
+
 Section Install
   ; The updater starts the installer and then exits. Wait for it to release its files.
   Call CheckPalgongRunning
@@ -1018,7 +1273,7 @@ Section Install
   WriteRegStr SHCTX "${UNINSTKEY}" "MainBinaryName" "${MAINBINARYNAME}.exe"
 
   ; Registry information for add/remove programs
-  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
+  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "팔공 업무도구"
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
@@ -1038,25 +1293,137 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
 
-  ; Create start menu shortcut (AppUserModelID = kr.palgongpdf.app 포함)
-  !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
-    Call CreateOrUpdateStartMenuShortcut
-  !insertmacro MUI_STARTMENU_WRITE_END
+  ; [팔공 업무도구] 구성 요소: 화면에서 고르지 않았으면(업데이트 등) 지난 값, 처음이면 모두 켜짐
+  ${If} $CompShown != 1
+    Call ReadComponents
+  ${EndIf}
+  WriteRegDWORD SHCTX "${UNINSTKEY}" "CompPdf" $CompPdf
+  WriteRegDWORD SHCTX "${UNINSTKEY}" "CompAuto" $CompAuto
+  WriteRegDWORD SHCTX "${UNINSTKEY}" "CompFinder" $CompFinder
+  WriteRegDWORD SHCTX "${UNINSTKEY}" "CompDesktop" $CompDesktop
+  ${If} $CompShown = 1
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --components pdf=$CompPdf,auto=$CompAuto,finder=$CompFinder'
+  ${EndIf}
 
-  ; [팔공PDF] 마침 화면의 SHOWREADME 슬롯을 「기본 PDF 뷰어로 설정」으로 쓰므로 바탕 화면 바로 가기는 항상 생성한다.
-  Call CreateOrUpdateDesktopShortcut
+  ${If} $CompPdf = 1
+    ; Create start menu shortcut (AppUserModelID = kr.palgongpdf.app 포함)
+    !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
+      Call CreateOrUpdateStartMenuShortcut
+    !insertmacro MUI_STARTMENU_WRITE_END
+    ${If} $CompDesktop = 1
+      Call CreateOrUpdateDesktopShortcut
+    ${Else}
+      !insertmacro RemoveOwnDesktopShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
+    ${EndIf}
+    ; [팔공PDF] 설치 후 PDF 연결 후보·기본 앱·탐색기 우클릭 메뉴를 등록한다.
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register'
+    WriteRegStr HKCU "Software\Classes\PalgongPDF.Document\DefaultIcon" "" "$\"$INSTDIR\pdf-doc.ico$\",0"
+  ${Else}
+    ; 팔공PDF를 빼고 설치: 바로가기·파일 연결·탐색기 메뉴를 치운다
+    Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    !insertmacro RemoveOwnDesktopShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --unregister'
+  ${EndIf}
 
-  ; [팔공PDF] 설치 후 PDF 연결 후보·기본 앱·탐색기 우클릭 메뉴를 등록한다.
-  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --register'
-
-  WriteRegStr HKCU "Software\Classes\PalgongPDF.Document\DefaultIcon" "" "$\"$INSTDIR\pdf-doc.ico$\",0"
+  ${If} $CompFinder = 1
+    Call CreateFinderShortcuts
+  ${ElseIf} $CompShown = 1
+    Delete "$SMPROGRAMS\팔공Finder.lnk"
+    !insertmacro RemoveOwnDesktopShortcut "$DESKTOP\팔공Finder.lnk"
+  ${EndIf}
   System::Call 'shell32::SHChangeNotify(i, i, p, p) v (0x08000000, 0, 0, 0)'
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--background --after-install"
+  ; [팔공 업무도구] 일반 설치 끝에서 최신 버전이 있으면 조용히 받아 덮어쓴다(/S /UPDATE·/P·/S는 건너뜀).
+  StrCpy $LatestInstalledVersion ""
+  ${IfNot} ${Silent}
+  ${AndIf} $CmdUpdate != 1
+  ${AndIf} $PassiveMode != 1
+    DetailPrint "최신 버전을 확인하는 중…"
+    InitPluginsDir
+    Delete "$PLUGINSDIR\latest-status.txt"
+    CopyFiles /SILENT "$INSTDIR\${MAINBINARYNAME}.exe" "$PLUGINSDIR\${MAINBINARYNAME}.exe"
+    StrCpy $LatestStatusShown 0
+    System::Call '*(i 68, p 0, p 0, p 0, i 0, i 0, i 0, i 0, i 0, i 0, i 0, i 0, &i2 0, &i2 0, p 0, p 0, p 0, p 0) p.r1'
+    System::Call '*(p 0, p 0, i 0, i 0) p.r2'
+    StrCpy $8 '"$PLUGINSDIR\${MAINBINARYNAME}.exe" --install-latest --status-file "$PLUGINSDIR\latest-status.txt"'
+    StrCpy $9 "$INSTDIR"
+    System::Call 'kernel32::CreateProcessW(p 0, w r8, p 0, p 0, i 0, i 0x08000000, p 0, w r9, p r1, p r2) i.r0'
+    ${If} $0 != 0
+      System::Call '*$2(p.r3, p.r4, i, i)'
+      System::Call 'kernel32::CloseHandle(p r4)'
+      StrCpy $R0 0
+      ${Do}
+        System::Call 'kernel32::WaitForSingleObject(p r3, i 250) i.r5'
+        ${If} $LatestStatusShown = 0
+        ${AndIf} ${FileExists} "$PLUGINSDIR\latest-status.txt"
+          FileOpen $6 "$PLUGINSDIR\latest-status.txt" r
+          FileRead $6 $7
+          FileClose $6
+          ${If} $7 == "downloading"
+            StrCpy $LatestStatusShown 1
+            DetailPrint "최신 버전을 받는 중…"
+          ${EndIf}
+        ${EndIf}
+        ${IfThen} $5 = 0 ${|} ${ExitDo} ${|}
+        IntOp $R0 $R0 + 1
+        ${IfThen} $R0 >= 360 ${|} ${ExitDo} ${|}
+      ${Loop}
+      ${If} $5 != 0
+        System::Call 'kernel32::TerminateProcess(p r3, i 1)'
+        StrCpy $6 0
+      ${Else}
+        System::Call 'kernel32::GetExitCodeProcess(p r3, *i.r6)'
+      ${EndIf}
+      System::Call 'kernel32::CloseHandle(p r3)'
+      ${If} $6 = 10
+        ReadRegStr $LatestInstalledVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+        ${If} $LatestInstalledVersion == ""
+        ${AndIf} ${FileExists} "$PLUGINSDIR\latest-status.txt"
+          FileOpen $6 "$PLUGINSDIR\latest-status.txt" r
+          FileRead $6 $7
+          FileClose $6
+          StrCpy $0 $7 10
+          ${If} $0 == "installed:"
+            StrCpy $LatestInstalledVersion $7 "" 10
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    System::Free $1
+    System::Free $2
+    Delete "$PLUGINSDIR\latest-status.txt"
+    Delete "$PLUGINSDIR\${MAINBINARYNAME}.exe"
+  ${EndIf}
+
+  ${If} $LatestInstalledVersion == ""
+    ; [팔공 업무도구] 일반 설치·조용한 업데이트(`/S /UPDATE` 포함) 모두 팔공Finder가 켜져 있으면 빠른 색인을 늘 설치/갱신한다.
+    ${If} $CompFinder = 1
+    ${AndIf} ${FileExists} "$INSTDIR\PalgongIndexSvc.exe"
+      ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\PalgongIndexSvc" "ImagePath"
+      SetRegView 64
+      ReadRegStr $1 HKLM "Software\PalgongIndexSvc" "Version"
+      SetRegView lastused
+      StrCpy $2 0
+      ${If} $0 == ""
+      ${OrIf} $1 == ""
+        StrCpy $2 1
+      ${Else}
+        nsis_tauri_utils::SemverCompare "${VERSION}" "$1"
+        Pop $3
+        ${If} $3 = 1
+          StrCpy $2 1
+        ${EndIf}
+      ${EndIf}
+      ${If} $2 = 1
+        !insertmacro RunIndexSvcElevated "--install"
+      ${EndIf}
+    ${EndIf}
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--background --after-install"
+  ${EndIf}
 
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
@@ -1111,6 +1478,7 @@ Function un.onInit
   ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
+    StrCpy $CmdUpdate 1
   ${EndIf}
 FunctionEnd
 
@@ -1126,6 +1494,22 @@ Section Uninstall
   ${If} $UpdateMode <> 1
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --unregister'
+  ${EndIf}
+
+  ; [팔공 업무도구] 앱 데이터 삭제 시 location.json이 가리키는 옮긴 색인 폴더의 Finder 파일도 정리.
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --cleanup-finder-data'
+  ${EndIf}
+
+  ; [팔공 업무도구] 빠른 색인 서비스가 설치돼 있으면 제거(거절 시 오류 없이 통과).
+  ${If} $UpdateMode <> 1
+  ${AndIf} ${FileExists} "$INSTDIR\PalgongIndexSvc.exe"
+    ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\PalgongIndexSvc" "ImagePath"
+    ${If} $0 != ""
+      !insertmacro RunIndexSvcElevated "--uninstall"
+    ${EndIf}
   ${EndIf}
 
   ; Delete the app directory and its content from disk
@@ -1186,6 +1570,12 @@ Section Uninstall
       Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
     ${EndIf}
 
+    ; [팔공 업무도구] 팔공Finder 바로가기
+    !insertmacro UnpinShortcut "$SMPROGRAMS\팔공Finder.lnk"
+    Delete "$SMPROGRAMS\팔공Finder.lnk"
+    !insertmacro UnpinShortcut "$DESKTOP\팔공Finder.lnk"
+    Delete "$DESKTOP\팔공Finder.lnk"
+
     ; Remove desktop shortcuts
     !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
     Pop $0
@@ -1234,6 +1624,7 @@ Section Uninstall
     RMDir /r "$LOCALAPPDATA\PalgongPDF\stamps"
     RMDir /r "$LOCALAPPDATA\PalgongPDF\recovery"
     RMDir /r "$LOCALAPPDATA\PalgongPDF\gwannae"
+    RMDir /r "$LOCALAPPDATA\PalgongPDF\finder"
     RMDir /r "$LOCALAPPDATA\PalgongPDF\migrated-from-ONpdf"
     RMDir "$LOCALAPPDATA\PalgongPDF"
     DeleteRegKey HKCU "Software\PalgongPDF\Migration"
@@ -1298,13 +1689,8 @@ Function CreateOrUpdateStartMenuShortcut
     Return
   ${EndIf}
 
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
-    ${EndIf}
+  ${If} $NoShortcutMode = 1
+    Return
   ${EndIf}
 
   !if "${STARTMENUFOLDER}" != ""
@@ -1327,13 +1713,11 @@ Function CreateOrUpdateDesktopShortcut
     Return
   ${EndIf}
 
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
-    ${EndIf}
+  ${If} $NoShortcutMode = 1
+    Return
+  ${EndIf}
+  ${If} $CompDesktop != 1
+    Return
   ${EndIf}
 
   CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
